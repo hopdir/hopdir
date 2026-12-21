@@ -406,7 +406,7 @@ fn update_notice(home: &Path) {
         .and_then(|t| t.elapsed().ok())
         .is_some_and(|d| d < Duration::from_secs(24 * 3600));
     if newer && !recent {
-        if windows_app() {
+        if app_copy() {
             eprintln!("hopdir: version {latest} is available; update from the Hopdir app.");
         } else {
             eprintln!("hopdir: version {latest} is available; run `hopdir update`.");
@@ -418,7 +418,7 @@ fn update_notice(home: &Path) {
 async fn connect(home: Option<&Path>) -> Result<Client> {
     let dir = config_dir(home)?;
     Client::connect(&dir).await.map_err(|e| match e {
-        hopdir_ipc::ClientError::NotRunning(_) if windows_app() => {
+        hopdir_ipc::ClientError::NotRunning(_) if app_copy() => {
             "Hopdir is not running: open the Hopdir app, or run `hopdir start`".to_owned()
         }
         e => e.to_string(),
@@ -432,20 +432,38 @@ fn config_dir(home: Option<&Path>) -> Result<PathBuf> {
     }
 }
 
-/// What `hopdir service` says where the Windows app runs Hopdir.
-const NO_SERVICE: &str = "on Windows the Hopdir app runs Hopdir: there is no separate service. \
+/// What `hopdir service` says where the Hopdir app runs Hopdir.
+const NO_SERVICE: &str = "the Hopdir app runs Hopdir: there is no separate service. \
      It starts at sign-in with the app's \"Open Hopdir at login\" setting; `hopdir start` \
      opens it now";
 
-/// Whether this copy was installed by the Windows app's installer, which
-/// writes `install-source` = `app` next to it (ADR 0038): then the app is
-/// the daemon (ADR 0059).
-fn windows_app() -> bool {
-    cfg!(windows)
-        && std::env::current_exe()
-            .ok()
-            .and_then(|exe| std::fs::read_to_string(exe.parent()?.join("install-source")).ok())
-            .is_some_and(|s| s.trim() == "app")
+/// This program, links followed.
+fn own_exe() -> Option<PathBuf> {
+    std::fs::canonicalize(std::env::current_exe().ok()?).ok()
+}
+
+/// Whether this copy belongs to the Hopdir app, which is then the daemon
+/// (ADR 0059, 0066): on Windows its installer writes `install-source` =
+/// `app` next to it (ADR 0038); on a Mac it lies inside `Hopdir.app`, next
+/// to the app's own program, and is reached by a link (ADR 0087).
+fn app_copy() -> bool {
+    let Some(exe) = own_exe() else {
+        return false;
+    };
+    if cfg!(windows) {
+        return std::fs::read_to_string(exe.with_file_name("install-source"))
+            .is_ok_and(|s| s.trim() == "app");
+    }
+    cfg!(target_os = "macos") && exe.with_file_name("hopdir-desktop").is_file()
+}
+
+/// The `Hopdir.app` this copy lies in, on a Mac.
+fn mac_app_bundle() -> Option<PathBuf> {
+    // Hopdir.app/Contents/MacOS/hopdir
+    let exe = own_exe()?;
+    let bundle = exe.parent()?.parent()?.parent()?;
+    (cfg!(target_os = "macos") && bundle.extension().is_some_and(|e| e == "app"))
+        .then(|| bundle.to_owned())
 }
 
 /// `hopdir start`: opens the Windows app in the tray, or starts `hopdird`
@@ -456,7 +474,20 @@ async fn start(home: Option<&Path>) -> Result<()> {
         println!("Hopdir is running");
         return Ok(());
     }
-    let (exe, args): (PathBuf, Vec<std::ffi::OsString>) = if windows_app() {
+    let mac_app = mac_app_bundle().filter(|_| app_copy());
+    let (exe, args): (PathBuf, Vec<std::ffi::OsString>) = if let Some(bundle) = mac_app {
+        // In the background, with no window.
+        (
+            PathBuf::from("/usr/bin/open"),
+            vec![
+                "-g".into(),
+                "-a".into(),
+                bundle.into(),
+                "--args".into(),
+                "--hidden".into(),
+            ],
+        )
+    } else if app_copy() {
         let app = std::env::current_exe()
             .map_err(|e| e.to_string())?
             .with_file_name("hopdir-desktop.exe");
@@ -654,7 +685,7 @@ fn unexpected(r: &Response) -> String {
 
 async fn run(cli: Cli) -> Result<()> {
     if let Command::Service { action } = &cli.command {
-        if windows_app() {
+        if app_copy() {
             return Err(NO_SERVICE.to_owned());
         }
         return service(action, cli.home.as_deref());
@@ -663,7 +694,7 @@ async fn run(cli: Cli) -> Result<()> {
         return start(cli.home.as_deref()).await;
     }
     if let Command::Update { .. } = &cli.command
-        && windows_app()
+        && app_copy()
     {
         println!(
             "Hopdir updates itself: open it and use Updates › Check for updates (or the tray menu)."
@@ -933,7 +964,7 @@ async fn run(cli: Cli) -> Result<()> {
             call(&c, Request::Stop).await?;
             println!(
                 "{}",
-                if windows_app() {
+                if app_copy() {
                     "Hopdir is quitting"
                 } else {
                     "daemon stopping"
@@ -1041,11 +1072,7 @@ async fn status(c: &Client, out: Output) -> Result<()> {
         println!(
             "{} ({} pid {}, up {})",
             s.version,
-            if windows_app() {
-                "Hopdir app,"
-            } else {
-                "daemon"
-            },
+            if app_copy() { "Hopdir app," } else { "daemon" },
             s.pid,
             duration(s.uptime_s)
         );

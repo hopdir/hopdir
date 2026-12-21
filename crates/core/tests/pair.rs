@@ -41,14 +41,15 @@ async fn status(c: &Client) -> Status {
     }
 }
 
-/// Waits for an offer to pair.
-async fn offer(c: &Client) -> PairOffer {
+/// Waits for an offer to pair from the device `from`. Other offers are
+/// left alone: a real Hopdir on this LAN may have its window open too.
+async fn offer(c: &Client, from: &str) -> PairOffer {
     let t = Instant::now();
     loop {
         if let Some(o) = status(c)
             .await
             .pairing
-            .and_then(|p| p.offers.into_iter().next())
+            .and_then(|p| p.offers.into_iter().find(|o| o.device_id == from))
         {
             return o;
         }
@@ -82,7 +83,7 @@ async fn two_devices_pair_on_the_lan() {
         ));
     }
     let t = Instant::now();
-    let (oa, ob) = tokio::join!(offer(&ac), offer(&bc));
+    let (oa, ob) = tokio::join!(offer(&ac, &b_id), offer(&bc, &a_id));
     println!("offered after {:?}", t.elapsed());
     assert_eq!((oa.name.as_str(), ob.name.as_str()), ("Laptop", "Studio"));
     assert_eq!((&oa.device_id, &ob.device_id), (&b_id, &a_id));
@@ -118,10 +119,11 @@ async fn two_devices_pair_on_the_lan() {
 async fn a_declined_pairing_adds_nothing(dirs: &std::path::Path) {
     let (_a, ac) = start(Home::at(dirs.join("c")), "Desk").await;
     let (_b, bc) = start(Home::at(dirs.join("d")), "Tablet").await;
+    let (a_id, b_id) = (status(&ac).await.id, status(&bc).await.id);
     for c in [&ac, &bc] {
         c.call(Request::PairStart).await.unwrap();
     }
-    let (oa, ob) = tokio::join!(offer(&ac), offer(&bc));
+    let (oa, ob) = tokio::join!(offer(&ac, &b_id), offer(&bc, &a_id));
     ac.call(Request::PairAnswer {
         id: oa.id,
         accept: true,
