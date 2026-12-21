@@ -10,7 +10,11 @@ use std::{
 use hopdir_proto::coord::{AccountDevice, DeviceList, ServerEvent};
 use tokio::sync::mpsc;
 
-use crate::store::{Device, Store, StoreError};
+use crate::{
+    billing,
+    config::BillingConfig,
+    store::{Device, Store, StoreError},
+};
 
 /// What an online device reported.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -42,6 +46,7 @@ pub struct Presence {
     inner: Arc<Mutex<Inner>>,
     store: Store,
     relay: Option<String>,
+    billing: BillingConfig,
 }
 
 /// A device's registration in the table; removing it marks the device
@@ -56,11 +61,12 @@ pub struct Online {
 
 impl Presence {
     /// An empty table.
-    pub fn new(store: Store, relay: Option<String>) -> Self {
+    pub fn new(store: Store, relay: Option<String>, billing: BillingConfig) -> Self {
         Self {
             inner: Arc::default(),
             store,
             relay,
+            billing,
         }
     }
 
@@ -151,6 +157,9 @@ impl Presence {
         you: &str,
     ) -> Result<DeviceList, StoreError> {
         let devices = self.store.devices(account_id).await?;
+        let plan = billing::access(&self.store, &self.billing, account_id, crate::now())
+            .await?
+            .plan();
         let inner = self.lock();
         let online = inner.accounts.get(account_id);
         Ok(DeviceList {
@@ -174,6 +183,7 @@ impl Presence {
                 })
                 .collect(),
             relay: self.relay.clone(),
+            plan,
         })
     }
 

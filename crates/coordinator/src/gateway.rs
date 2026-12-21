@@ -368,7 +368,7 @@ fn gateways(app: &App) -> ApiResult<&Arc<Gateways>> {
 /// The phone's gateway, for its bearer token.
 async fn gateway_for(app: &App, headers: &HeaderMap) -> ApiResult<(Arc<Daemon>, Busy)> {
     let g = gateways(app)?;
-    let device = api::device_from(app, headers).await?;
+    let device = api::paid_device_from(app, headers).await?;
     if !device.is_gateway() {
         return Err(Fail::new(
             StatusCode::FORBIDDEN,
@@ -787,7 +787,7 @@ pub async fn media_open(
     Json(req): Json<app::MediaOpen>,
 ) -> ApiResult<Json<app::MediaOpened>> {
     let g = gateways(&app)?;
-    let device = api::device_from(&app, &headers).await?;
+    let device = api::paid_device_from(&app, &headers).await?;
     if !device.is_gateway() {
         return Err(Fail::new(
             StatusCode::FORBIDDEN,
@@ -834,7 +834,7 @@ pub async fn media_close(
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> ApiResult<StatusCode> {
     let g = gateways(&app)?;
-    let device = api::device_from(&app, &headers).await?;
+    let device = api::paid_device_from(&app, &headers).await?;
     let owner = g.media().get(&id).cloned();
     if owner.as_deref() == Some(device.id.as_str()) {
         g.media().remove(&id);

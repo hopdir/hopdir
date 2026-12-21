@@ -23,8 +23,12 @@ const EMAIL: &str = "owner@example.com";
 const PASSWORD: &str = "correct horse battery";
 
 async fn server(db: &str) -> Coordinator {
+    server_with(db, "").await
+}
+
+async fn server_with(db: &str, extra: &str) -> Coordinator {
     let config = Config::parse(&format!(
-        "public_url = \"http://127.0.0.1\"\nlisten = \"127.0.0.1:0\"\ndatabase = '{db}'\n[sign_in]\nlocal = true\n"
+        "public_url = \"http://127.0.0.1\"\nlisten = \"127.0.0.1:0\"\ndatabase = '{db}'\n[sign_in]\nlocal = true\n{extra}"
     ))
     .unwrap();
     let store = Store::open(&config.database).await.unwrap();
@@ -360,4 +364,183 @@ async fn sign_in_presence_and_revocation() {
     for db in support::all() {
         run(&db.url).await;
     }
+}
+
+/// A server that charges (ADR 0083): signing in still works after the
+/// trial, but the device list, the event channel and the relay refuse the
+/// account with 402 until it is paid, and accept it again once it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ended_trial_needs_a_subscription() {
+    let _ = std::sync::Arc::unwrap_or_clone(hopdir_coordinator::tls_provider()).install_default();
+    let db = support::sqlite();
+    // No trial days: the trial has ended at once.
+    let c = server_with(
+        &db.url,
+        "[billing]\nenabled = true\ntrial_days = 0\nmanage_url = \"https://hopdir.com/pricing\"\n",
+    )
+    .await;
+    let b = browser(&c).await;
+    let d = sign_in(&c, &b, "laptop").await;
+    let http = reqwest::Client::new();
+    let list = || {
+        http.get(format!("{}/v1/devices", base(&c)))
+            .bearer_auth(&d.token)
+            .send()
+    };
+    let r = list().await.unwrap();
+    assert_eq!(r.status(), 402);
+    let why: hopdir_proto::coord::ApiError = r.json().await.unwrap();
+    assert!(
+        why.error.contains("free trial") && why.error.contains("hopdir.com/pricing"),
+        "{}",
+        why.error
+    );
+    let refused = ClientBuilder::new()
+        .uri(&format!("ws://{}/v1/events", c.addr()))
+        .unwrap()
+        .add_header(
+            http::header::AUTHORIZATION,
+            http::HeaderValue::from_str(&format!("Bearer {}", d.token)).unwrap(),
+        )
+        .unwrap()
+        .connect()
+        .await;
+    assert!(
+        matches!(
+            refused,
+            Err(tokio_websockets::Error::Upgrade(
+                tokio_websockets::upgrade::Error::DidNotSwitchProtocols(402)
+            ))
+        ),
+        "{refused:?}"
+    );
+    let devices_page = b
+        .get(format!("{}/devices", base(&c)))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(devices_page.contains("free trial of this account has ended"));
+
+    // Paid: everything works again, and the list says until when.
+    let store = Store::open(&db.url).await.unwrap();
+    let until = now() + 30 * 86_400;
+    assert!(store.set_paid_until(EMAIL, Some(until)).await.unwrap());
+    let r = list().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let l: DeviceList = r.json().await.unwrap();
+    let plan = l.plan.unwrap();
+    assert_eq!(plan.state, hopdir_proto::coord::PlanState::Paid);
+    assert_eq!(plan.until, Some(until));
+    let mut ws = events(&c, &d).await;
+    let first = until_list(&mut ws).await;
+    assert!(first.plan.is_some());
+
+    // Lapsed: refused again, with the subscription named.
+    assert!(store.set_paid_until(EMAIL, Some(now() - 1)).await.unwrap());
+    let r = list().await.unwrap();
+    assert_eq!(r.status(), 402);
+    let why: hopdir_proto::coord::ApiError = r.json().await.unwrap();
+    assert!(why.error.contains("subscription"), "{}", why.error);
+    assert!(
+        !store
+            .set_paid_until("nobody@example.com", None)
+            .await
+            .unwrap()
+    );
+    c.shutdown().await;
+}
+
+/// A server that does not charge sends no plan.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn free_servers_send_no_plan() {
+    let _ = std::sync::Arc::unwrap_or_clone(hopdir_coordinator::tls_provider()).install_default();
+    let db = support::sqlite();
+    let c = server(&db.url).await;
+    let b = browser(&c).await;
+    let d = sign_in(&c, &b, "laptop").await;
+    let l: DeviceList = reqwest::Client::new()
+        .get(format!("{}/v1/devices", base(&c)))
+        .bearer_auth(&d.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(l.plan.is_none());
+    c.shutdown().await;
+}
+
+async fn until_list(ws: &mut Ws) -> DeviceList {
+    until(ws, |_| true).await
+}
+
+/// Counting installations (ADR 0085): pings are checked, one address brings
+/// only a few new ids an hour, and only ids seen on two different days
+/// count; a server that does not collect answers 404.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn installations_are_counted_and_spam_is_not() {
+    let db = support::sqlite();
+    let c = server_with(&db.url, "[stats]\ncollect = true\n").await;
+    let http = reqwest::Client::new();
+    let ping = |id: String, ip: &'static str| {
+        http.post(format!("{}/v1/stats", base(&c)))
+            .header("x-real-ip", ip)
+            .json(&hopdir_proto::coord::StatsPing {
+                install: id,
+                os: "windows".into(),
+                arch: "x86_64".into(),
+                version: "0.1.13".into(),
+            })
+            .send()
+    };
+    let id = |n: u8| format!("{n:02x}").repeat(16);
+    assert_eq!(
+        ping("nothex".into(), "1.1.1.1").await.unwrap().status(),
+        400
+    );
+    let limit = hopdir_coordinator::api::NEW_INSTALLS_PER_HOUR;
+    for n in 0..limit {
+        assert_eq!(ping(id(n as u8), "1.1.1.1").await.unwrap().status(), 204);
+    }
+    // A made-up id too many from the same address.
+    assert_eq!(ping(id(200), "1.1.1.1").await.unwrap().status(), 429);
+    // Known ids still count, and other addresses are not affected.
+    assert_eq!(ping(id(0), "1.1.1.1").await.unwrap().status(), 204);
+    assert_eq!(ping(id(201), "2.2.2.2").await.unwrap().status(), 204);
+
+    let store = Store::open(&db.url).await.unwrap();
+    let s = store.install_stats(now()).await.unwrap();
+    assert_eq!(s.pinged, i64::from(limit) + 1);
+    // Seen on one day only: not counted yet.
+    assert_eq!((s.total, s.active_1), (0, 0));
+    // The next day it comes back.
+    let tomorrow = now() + 86_400;
+    store
+        .record_install(&id(0), "windows", "x86_64", "0.1.13", tomorrow)
+        .await
+        .unwrap();
+    let s = store.install_stats(tomorrow).await.unwrap();
+    assert_eq!((s.total, s.active_1, s.active_30), (1, 1, 1));
+    assert_eq!(s.by_os, vec![("windows".to_owned(), 1)]);
+    c.shutdown().await;
+
+    let db = support::sqlite();
+    let c = server(&db.url).await;
+    let r = reqwest::Client::new()
+        .post(format!("{}/v1/stats", base(&c)))
+        .json(&hopdir_proto::coord::StatsPing {
+            install: id(1),
+            os: "macos".into(),
+            arch: "aarch64".into(),
+            version: "0.1.13".into(),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404);
+    c.shutdown().await;
 }

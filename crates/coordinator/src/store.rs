@@ -88,6 +88,27 @@ impl Device {
     }
 }
 
+/// Installation counts (ADR 0085).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstallStats {
+    /// Every id that ever sent a ping, made-up ones included.
+    pub pinged: i64,
+    /// Installations seen on at least two different days.
+    pub total: i64,
+    /// First seen in the last 7 days.
+    pub new_7: i64,
+    /// Seen today (UTC).
+    pub active_1: i64,
+    /// Seen in the last 7 days.
+    pub active_7: i64,
+    /// Seen in the last 30 days.
+    pub active_30: i64,
+    /// Installations by system.
+    pub by_os: Vec<(String, i64)>,
+    /// Versions of those seen in the last 30 days.
+    pub versions: Vec<(String, i64)>,
+}
+
 /// A pending device sign-in.
 #[derive(Clone, Debug, PartialEq, Eq, FromRow)]
 pub struct LoginRequest {
@@ -177,6 +198,113 @@ impl Store {
         Ok(on_pool!(self, p => sqlx::query_as::<_, Account>(
             "SELECT id, email FROM accounts WHERE id = $1")
             .bind(id).fetch_optional(p).await?))
+    }
+
+    /// Counts an installation's ping (ADR 0085): its system and version,
+    /// and that it was seen today.
+    pub async fn record_install(
+        &self,
+        id: &str,
+        os: &str,
+        arch: &str,
+        version: &str,
+        now: i64,
+    ) -> Result<()> {
+        let day = now.div_euclid(86_400);
+        on_pool!(self, p => {
+            sqlx::query(
+                "INSERT INTO installs (id, os, arch, version, first_seen, last_seen) \
+                 VALUES ($1, $2, $3, $4, $5, $5) ON CONFLICT (id) DO UPDATE SET \
+                 os = excluded.os, arch = excluded.arch, version = excluded.version, \
+                 last_seen = excluded.last_seen")
+                .bind(id).bind(os).bind(arch).bind(version).bind(now).execute(p).await?;
+            sqlx::query(
+                "INSERT INTO install_days (install_id, day) VALUES ($1, $2) \
+                 ON CONFLICT (install_id, day) DO NOTHING")
+                .bind(id).bind(day).execute(p).await?;
+        });
+        Ok(())
+    }
+
+    /// Whether this installation id was seen before.
+    pub async fn install_known(&self, id: &str) -> Result<bool> {
+        Ok(on_pool!(self, p => sqlx::query_as::<_, (i64,)>(
+            "SELECT COUNT(*) FROM installs WHERE id = $1")
+            .bind(id).fetch_one(p).await?)
+        .0 > 0)
+    }
+
+    /// The installation counts (ADR 0085). Only installations seen on at
+    /// least two different days count, so ids a script makes up once are
+    /// left out; `pinged` counts every id.
+    pub async fn install_stats(&self, now: i64) -> Result<InstallStats> {
+        macro_rules! real {
+            () => {
+                "SELECT install_id FROM install_days GROUP BY install_id HAVING COUNT(*) >= 2"
+            };
+        }
+        const ACTIVE: &str = concat!(
+            "SELECT COUNT(DISTINCT install_id) FROM install_days WHERE day >= $1 AND install_id IN (",
+            real!(),
+            ")"
+        );
+        const SINCE: &str = concat!(
+            "SELECT COUNT(*) FROM installs WHERE first_seen >= $1 AND id IN (",
+            real!(),
+            ")"
+        );
+        const PINGED: &str = "SELECT COUNT(*) FROM installs WHERE first_seen >= $1";
+        const BY_OS: &str = concat!(
+            "SELECT os, COUNT(*) FROM installs WHERE id IN (",
+            real!(),
+            ") GROUP BY os ORDER BY COUNT(*) DESC, os"
+        );
+        const VERSIONS: &str = concat!(
+            "SELECT version, COUNT(*) FROM installs WHERE last_seen >= $1 AND id IN (",
+            real!(),
+            ") GROUP BY version ORDER BY COUNT(*) DESC, version"
+        );
+        let today = now.div_euclid(86_400);
+        let since = |days: i64| today - days + 1;
+        let one = |q: &'static str, v: i64| async move {
+            Ok::<i64, StoreError>(
+                on_pool!(self, p => sqlx::query_as::<_, (i64,)>(q)
+                .bind(v).fetch_one(p).await?)
+                .0,
+            )
+        };
+        let by_os = on_pool!(self, p => sqlx::query_as::<_, (String, i64)>(BY_OS)
+            .fetch_all(p).await?);
+        let versions = on_pool!(self, p => sqlx::query_as::<_, (String, i64)>(VERSIONS)
+            .bind(since(30) * 86_400).fetch_all(p).await?);
+        Ok(InstallStats {
+            pinged: one(PINGED, i64::MIN).await?,
+            total: one(SINCE, i64::MIN).await?,
+            new_7: one(SINCE, since(7) * 86_400).await?,
+            active_1: one(ACTIVE, since(1)).await?,
+            active_7: one(ACTIVE, since(7)).await?,
+            active_30: one(ACTIVE, since(30)).await?,
+            by_os,
+            versions,
+        })
+    }
+
+    /// An account's creation time and the time its subscription is paid
+    /// until (ADR 0083).
+    pub async fn account_billing(&self, id: &str) -> Result<Option<(i64, Option<i64>)>> {
+        Ok(on_pool!(self, p => sqlx::query_as::<_, (i64, Option<i64>)>(
+            "SELECT created_at, paid_until FROM accounts WHERE id = $1")
+            .bind(id).fetch_optional(p).await?))
+    }
+
+    /// Sets the time the account's subscription is paid until (none: never
+    /// paid). Returns false if no account has this e-mail.
+    pub async fn set_paid_until(&self, email: &str, until: Option<i64>) -> Result<bool> {
+        let email = email.trim().to_lowercase();
+        let n = on_pool!(self, p => sqlx::query(
+            "UPDATE accounts SET paid_until = $1 WHERE email = $2")
+            .bind(until).bind(&email).execute(p).await?.rows_affected());
+        Ok(n > 0)
     }
 
     /// The account for this e-mail, created if new.

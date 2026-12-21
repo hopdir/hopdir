@@ -24,7 +24,7 @@ pub use conn::{ConnError, IncomingData, IncomingRequest, PathKind, PeerConnectio
 pub use iroh::{EndpointAddr, PublicKey, RelayUrl};
 pub use key::{DeviceKey, KeyError};
 pub use link::{Backoff, LinkState, PeerLink};
-pub use node::{BindError, ConnectError, MDNS_SERVICE, Node};
+pub use node::{BindError, ConnectError, LanEvent, MDNS_SERVICE, Node, PAIR_ALPN};
 
 /// QUIC connection close codes used by Hopdir.
 pub mod close_code {

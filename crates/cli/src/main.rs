@@ -171,6 +171,17 @@ enum Command {
         #[arg(value_parser = ["on", "off"])]
         state: String,
     },
+    /// Count this installation (on by default): a random id, the system and
+    /// the version are sent to Hopdir's server once a day, nothing else.
+    Stats {
+        /// `on` or `off`.
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+    },
+    /// Pair with another computer on this network: run `hopdir pair` (or
+    /// press Pair in the app) on both within ten minutes, check that both
+    /// show the same code, and accept on both.
+    Pair,
     /// Pause Hopdir on this device: close every connection to other devices
     /// and accept none, until `hopdir resume` or Hopdir restarts.
     Pause,
@@ -884,6 +895,13 @@ async fn run(cli: Cli) -> Result<()> {
             println!("keep awake: {state}");
             Ok(())
         }
+        Command::Stats { state } => {
+            let on = state == "on";
+            call(&c, Request::SetStats { on }).await?;
+            println!("counting this installation: {state}");
+            Ok(())
+        }
+        Command::Pair => pair(&c).await,
         Command::Pause | Command::Resume => {
             let on = matches!(cli.command, Command::Pause);
             call(&c, Request::SetPaused { on }).await?;
@@ -952,6 +970,66 @@ async fn login(c: &Client, server: Option<String>, name: Option<String>) -> Resu
     Ok(())
 }
 
+/// `hopdir pair`: opens the pairing window and asks about each device that
+/// offers to pair (ADR 0086).
+async fn pair(c: &Client) -> Result<()> {
+    call(c, Request::PairStart).await?;
+    println!("Pairing for 10 minutes. Run `hopdir pair` or press Pair on the other computer too.");
+    let mut asked = std::collections::HashSet::new();
+    let mut offered: Vec<(String, String)> = Vec::new();
+    loop {
+        let Response::Status(s) = call(c, Request::Status).await? else {
+            return Err("unexpected answer".into());
+        };
+        let Some(p) = s.pairing else {
+            println!();
+            let paired: Vec<_> = offered
+                .iter()
+                .filter(|(_, id)| s.devices.iter().any(|d| &d.id == id))
+                .map(|(name, _)| name.as_str())
+                .collect();
+            if paired.is_empty() {
+                println!("The pairing window closed; nothing was paired.");
+            } else {
+                println!("Paired with {}.", paired.join(", "));
+            }
+            return Ok(());
+        };
+        let left = p.seconds_left;
+        print!(
+            "\rLooking for a computer in pairing mode… {}:{:02} left until the window closes ",
+            left / 60,
+            left % 60
+        );
+        let _ = std::io::stdout().flush();
+        for o in p.offers {
+            if !asked.insert(o.id) {
+                continue;
+            }
+            offered.push((o.name.clone(), o.device_id.clone()));
+            print!(
+                "\n{} wants to pair. Code: {}\nDoes the other computer show the same code? Pair with it? [y/N] ",
+                o.name, o.code
+            );
+            let _ = std::io::stdout().flush();
+            let line = tokio::task::spawn_blocking(|| {
+                let mut l = String::new();
+                std::io::stdin().read_line(&mut l).map(|_| l)
+            })
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+            let accept = matches!(line.trim(), "y" | "Y" | "yes");
+            if let Err(e) = call(c, Request::PairAnswer { id: o.id, accept }).await {
+                println!("{e}");
+            } else if accept {
+                println!("Waiting for the other computer…");
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
 async fn status(c: &Client, out: Output) -> Result<()> {
     let started = Instant::now();
     let r = call(c, Request::Status).await?;
@@ -994,6 +1072,22 @@ async fn status(c: &Client, out: Output) -> Result<()> {
                 }
             ),
             None => println!("account: not signed in (`hopdir login`)"),
+        }
+        if let Some(a) = &s.account {
+            if let Some(why) = &a.ended {
+                println!("plan: {why}");
+            } else if let Some(p) = &a.plan {
+                let days = p.until.map(|u| ((u - unix_now()).max(0) + 86_399) / 86_400);
+                match (p.state, days) {
+                    (hopdir_proto::coord::PlanState::Trial, Some(d)) => {
+                        println!("plan: free trial, {d} day(s) left");
+                    }
+                    (hopdir_proto::coord::PlanState::Trial, None) => println!("plan: free trial"),
+                    (hopdir_proto::coord::PlanState::Paid, _) => {
+                        println!("plan: subscription active")
+                    }
+                }
+            }
         }
         match &s.mount {
             Some(m) => println!("mounted on {m}"),
@@ -1320,6 +1414,14 @@ fn utc_minute(ns: i64) -> String {
         rem / 3600,
         rem % 3600 / 60
     )
+}
+
+/// Seconds since 1970.
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or_default()
 }
 
 #[cfg(test)]

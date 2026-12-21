@@ -84,6 +84,8 @@ mod tests {
             shares: 0,
             devices: vec![],
             keep_awake: false,
+            stats_off: false,
+            pairing: None,
             log_file: None,
             account: None,
             cache: None,

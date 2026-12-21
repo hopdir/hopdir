@@ -20,7 +20,7 @@ use iroh_base::{PublicKey, Signature};
 use tokio::sync::mpsc;
 
 use crate::{
-    App, now,
+    App, billing, now,
     presence::Reach,
     secret,
     store::{Device, StoreError},
@@ -28,6 +28,9 @@ use crate::{
 
 /// How long a sign-in code lives.
 pub const LOGIN_TTL_S: i64 = 600;
+/// How often an open event channel checks that its account may still use
+/// this server (ADR 0083).
+const PLAN_CHECK_EVERY: Duration = Duration::from_secs(600);
 /// Seconds between polls the device is asked to keep.
 pub const POLL_INTERVAL_S: u64 = 2;
 
@@ -66,6 +69,96 @@ pub async fn well_known(State(app): State<App>) -> Json<WellKnown> {
         relay: app.config.relay.url.clone(),
         sign_in: app.sign_in_methods(),
     })
+}
+
+/// `POST /v1/stats`: an installation counting itself (ADR 0085). Stores the
+/// random id, the system, the version and the day; never the address.
+pub async fn stats(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(p): Json<coord::StatsPing>,
+) -> ApiResult<StatusCode> {
+    if !app.config.stats.collect {
+        return Err(Fail::new(
+            StatusCode::NOT_FOUND,
+            "this server does not count installations",
+        ));
+    }
+    let id = p.install.trim().to_ascii_lowercase();
+    if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(Fail::new(
+            StatusCode::BAD_REQUEST,
+            "invalid installation id",
+        ));
+    }
+    let arch = match p.arch.as_str() {
+        "x86_64" | "aarch64" => p.arch.as_str(),
+        _ => "other",
+    };
+    let version = p.version.trim();
+    let version = if !version.is_empty()
+        && version.len() <= 32
+        && version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+    {
+        version
+    } else {
+        "other"
+    };
+    let os = match clean_os(&p.os).as_str() {
+        "windows" | "macos" | "linux" => clean_os(&p.os),
+        _ => "other".to_owned(),
+    };
+    // One address may bring only a few new ids an hour, so a script that
+    // makes up ids gets nowhere; the address is kept in memory for that
+    // hour only, never stored. Behind the proxy it is `X-Real-IP`.
+    if !app.store.install_known(&id).await? {
+        let from = headers
+            .get("x-real-ip")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("direct");
+        if !app.new_installs.allow(from) {
+            return Err(Fail::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too many new installations",
+            ));
+        }
+    }
+    app.store
+        .record_install(&id, &os, arch, version, now())
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// New installation ids an address may bring in an hour.
+pub const NEW_INSTALLS_PER_HOUR: u32 = 5;
+/// Addresses remembered at once; past this, unknown ones are refused until
+/// the hour turns, so the table cannot grow without bound.
+const NEW_INSTALL_ADDRESSES: usize = 100_000;
+
+/// New installation ids per address in the current hour, in memory only.
+#[derive(Debug, Default)]
+pub struct NewInstalls(std::sync::Mutex<std::collections::HashMap<String, (u32, Instant)>>);
+
+impl NewInstalls {
+    /// Counts one new id from `from`; false past the limit.
+    pub(crate) fn allow(&self, from: &str) -> bool {
+        let mut m = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        m.retain(|_, (_, t)| t.elapsed() < Duration::from_secs(3600));
+        if !m.contains_key(from) && m.len() >= NEW_INSTALL_ADDRESSES {
+            return false;
+        }
+        let e = m.entry(from.to_owned()).or_insert((0, Instant::now()));
+        if e.0 >= NEW_INSTALLS_PER_HOUR {
+            return false;
+        }
+        e.0 += 1;
+        true
+    }
 }
 
 /// Makes a device name safe for paths and `devices.toml`.
@@ -272,6 +365,17 @@ pub async fn device_from(app: &App, headers: &HeaderMap) -> ApiResult<Device> {
         })
 }
 
+/// The device a bearer token belongs to, if its account may use this
+/// server now (ADR 0083): `402 Payment Required` after the trial or the
+/// subscription has ended.
+pub async fn paid_device_from(app: &App, headers: &HeaderMap) -> ApiResult<Device> {
+    let d = device_from(app, headers).await?;
+    billing::access(&app.store, &app.config.billing, &d.account_id, now())
+        .await?
+        .check()?;
+    Ok(d)
+}
+
 async fn list_for(app: &App, d: &Device) -> ApiResult<DeviceList> {
     let email = app
         .store
@@ -287,7 +391,7 @@ async fn list_for(app: &App, d: &Device) -> ApiResult<DeviceList> {
 
 /// `GET /v1/devices`.
 pub async fn devices(State(app): State<App>, headers: HeaderMap) -> ApiResult<Json<DeviceList>> {
-    let d = device_from(&app, &headers).await?;
+    let d = paid_device_from(&app, &headers).await?;
     Ok(Json(list_for(&app, &d).await?))
 }
 
@@ -334,7 +438,7 @@ pub async fn events(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> ApiResult<Response> {
-    let device = device_from(&app, &headers).await?;
+    let device = paid_device_from(&app, &headers).await?;
     Ok(ws.on_upgrade(move |socket| async move {
         if let Err(e) = run_events(app, device, socket).await {
             tracing::debug!(error = %e, "event channel ended");
@@ -377,6 +481,8 @@ async fn run_events(app: App, device: Device, mut socket: WebSocket) -> Result<(
     let mut last_heard = Instant::now();
     let mut ticker = tokio::time::interval(Duration::from_secs(1));
     let mut last_ping = Instant::now();
+    // A trial or subscription can end while the channel is open.
+    let mut last_plan_check = Instant::now();
     let result = loop {
         tokio::select! {
             ev = rx.recv() => {
@@ -406,6 +512,16 @@ async fn run_events(app: App, device: Device, mut socket: WebSocket) -> Result<(
             _ = ticker.tick() => {
                 if last_heard.elapsed() > offline_after {
                     break Err("no answer from the device".to_owned());
+                }
+                if last_plan_check.elapsed() >= PLAN_CHECK_EVERY {
+                    last_plan_check = Instant::now();
+                    let access = billing::access(&app.store, &app.config.billing, &device.account_id, now())
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    if !access.allowed() {
+                        let _ = socket.send(Message::Close(None)).await;
+                        break Ok(());
+                    }
                 }
                 if last_ping.elapsed() >= ping {
                     last_ping = Instant::now();

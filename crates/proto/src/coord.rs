@@ -183,6 +183,35 @@ pub struct DeviceList {
     /// The relay to use.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay: Option<String>,
+    /// The account's plan, on a server that charges for its use (ADR 0083);
+    /// none on servers that do not, such as self-hosted ones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<Plan>,
+}
+
+/// An account's access to a server that charges for its use (ADR 0083).
+/// When the trial or the subscription has ended, the server answers
+/// `402 Payment Required` instead, with the reason in [`ApiError`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Plan {
+    /// `trial` or `paid`.
+    pub state: PlanState,
+    /// When it ends (Unix seconds); none for a subscription with no end set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<i64>,
+    /// Where to subscribe or manage the subscription.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manage_url: Option<String>,
+}
+
+/// See [`Plan`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanState {
+    /// The free trial after the account was created.
+    Trial,
+    /// A subscription.
+    Paid,
 }
 
 /// Messages from a device on the event WebSocket (`GET /v1/events`).
@@ -266,3 +295,23 @@ mod tests {
         assert!(!w.supports_this_client());
     }
 }
+
+/// `POST /v1/stats`: an installation counting itself, once at its first
+/// start and then once a day (ADR 0085). Nothing else is sent: no account,
+/// no device id, no names. Turned off with `hopdir stats off`, the switch
+/// in the app, or `HOPDIR_NO_STATS=1`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatsPing {
+    /// Random id made at the first start, 32 hex characters; unrelated to
+    /// the device key and the account.
+    pub install: String,
+    /// `windows`, `macos`, `linux` or `other`.
+    pub os: String,
+    /// `x86_64`, `aarch64` or `other`.
+    pub arch: String,
+    /// Hopdir's version, such as `0.1.12`.
+    pub version: String,
+}
+
+/// Where official releases send [`StatsPing`]s.
+pub const STATS_URL: &str = "https://api.hopdir.com/v1/stats";

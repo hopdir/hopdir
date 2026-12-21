@@ -166,6 +166,23 @@ pub enum Request {
         /// On or off.
         on: bool,
     },
+    /// Counting this installation (ADR 0085), on by default.
+    SetStats {
+        /// On or off.
+        on: bool,
+    },
+    /// Opens the pairing window for ten minutes (ADR 0086): devices on the
+    /// LAN with theirs open are offered, see [`Status::pairing`].
+    PairStart,
+    /// Closes the pairing window; waiting offers are declined.
+    PairStop,
+    /// The user's answer to a pairing offer.
+    PairAnswer {
+        /// The offer's number.
+        id: u64,
+        /// Pair with that device.
+        accept: bool,
+    },
     /// Pauses or resumes Hopdir on this device (ADR 0033): while paused,
     /// every connection to other devices is closed and none is accepted,
     /// so its shares are unreachable and the mount shows no devices. Not
@@ -664,11 +681,19 @@ pub struct Status {
     pub devices: Vec<DeviceInfo>,
     /// Keep-awake setting.
     pub keep_awake: bool,
+    /// Counting this installation is off (ADR 0085): by the setting or by
+    /// `HOPDIR_NO_STATS`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stats_off: bool,
+    /// The pairing window, while open (ADR 0086).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pairing: Option<PairingStatus>,
     /// Where the daemon logs.
     pub log_file: Option<String>,
-    /// The coordinator account, if signed in.
+    /// The coordinator account, if signed in (boxed: it keeps the API's
+    /// messages small).
     #[serde(default)]
-    pub account: Option<AccountInfo>,
+    pub account: Option<Box<AccountInfo>>,
     /// The local block cache, if on.
     #[serde(default)]
     pub cache: Option<CacheInfo>,
@@ -722,6 +747,28 @@ pub struct CacheInfo {
     pub key: String,
 }
 
+/// The open pairing window (ADR 0086).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairingStatus {
+    /// Seconds until it closes.
+    pub seconds_left: u64,
+    /// Devices offering to pair, waiting for an answer.
+    pub offers: Vec<PairOffer>,
+}
+
+/// A device offering to pair.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairOffer {
+    /// Its number, for [`Request::PairAnswer`].
+    pub id: u64,
+    /// The device's name.
+    pub name: String,
+    /// Its id.
+    pub device_id: String,
+    /// The code both devices show; it must match.
+    pub code: String,
+}
+
 /// The coordinator account this device is signed in to.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountInfo {
@@ -733,6 +780,13 @@ pub struct AccountInfo {
     pub device_name: String,
     /// The event channel to the coordinator is up.
     pub connected: bool,
+    /// The account's plan, on a server that charges for its use (ADR 0083).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<hopdir_proto::coord::Plan>,
+    /// Why that server refuses the account now: its trial or subscription
+    /// has ended. The home network still works.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<String>,
 }
 
 /// A known device.

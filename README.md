@@ -77,6 +77,10 @@ hopdir mount                    # every device's shares in ~/Hopdir (a drive on 
 
 `hopdir-server` runs in Docker with a few lines of configuration: see [docs/self-hosting.md](docs/self-hosting.md) and [`deploy/`](deploy). Self-hosting is fully supported and free.
 
+## Counting installations
+
+Official releases send a random installation id, the system and the version to Hopdir's server once a day, so we know how many people use Hopdir. Nothing else is sent: no account, no names, no files, and the address is not kept. Turn it off with `hopdir stats off`, the switch in the app's Settings, or `HOPDIR_NO_STATS=1`. Builds from source never send it.
+
 ## Contributing
 
 Bug reports, fixes and measurements are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) explains how to run the checks before sending a change.

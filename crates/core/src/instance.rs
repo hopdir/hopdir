@@ -63,6 +63,10 @@ pub struct Settings {
     /// the OS choose (tests).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phone_port: Option<u16>,
+    /// Count this installation (default on, ADR 0085): a random id, the
+    /// system and the version, once a day.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stats: Option<bool>,
     /// Check for updates once a day (default on, ADR 0038).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update_check: Option<bool>,

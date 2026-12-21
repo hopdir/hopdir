@@ -62,6 +62,10 @@ impl Role {
                 | Request::Mount { .. }
                 | Request::Unmount
                 | Request::SetKeepAwake { .. }
+                | Request::SetStats { .. }
+                | Request::PairStart
+                | Request::PairStop
+                | Request::PairAnswer { .. }
                 | Request::SetName { .. }
                 | Request::Agents
                 | Request::SetAgents { .. }
@@ -101,7 +105,15 @@ struct Cloud {
     clients: Vec<(PublicKey, String)>,
     /// The channel and the task that applies its events.
     tasks: Vec<tokio::task::JoinHandle<()>>,
+    /// The account's plan, on a server that charges (ADR 0083).
+    plan: Option<hopdir_proto::coord::Plan>,
+    /// Why the server refuses the account now: its trial or subscription
+    /// has ended (ADR 0083).
+    ended: Option<String>,
 }
+
+/// How long a change waits for the one in progress before it gives up.
+const EDIT_WAIT: Duration = Duration::from_secs(30);
 
 /// A running daemon.
 #[derive(Debug)]
@@ -112,8 +124,16 @@ pub struct Daemon {
     started: Instant,
     log_file: Option<PathBuf>,
     keep_awake: Mutex<Option<KeepAwake>>,
-    /// Serializes edits of the configuration files and sign-in.
-    edit: tokio::sync::Mutex<()>,
+    /// Serializes edits of the configuration files and sign-in; holds what
+    /// the current edit is, so one that waits too long can say what it
+    /// waits for.
+    edit: tokio::sync::Mutex<&'static str>,
+    /// The edit in progress, readable while [`Self::edit`] is held.
+    editing: Mutex<&'static str>,
+    /// A sign-in is waiting for its code to be approved.
+    logging_in: AtomicBool,
+    /// The pairing window and its offers (ADR 0086).
+    pairing: crate::pair::Pairing,
     cloud: Mutex<Cloud>,
     cloud_connected: AtomicBool,
     /// Where the cache key is kept, if the cache is on.
@@ -204,7 +224,10 @@ impl Daemon {
             started: Instant::now(),
             log_file,
             keep_awake: Mutex::new(None),
-            edit: tokio::sync::Mutex::new(()),
+            edit: tokio::sync::Mutex::new(""),
+            editing: Mutex::new(""),
+            logging_in: AtomicBool::new(false),
+            pairing: crate::pair::Pairing::default(),
             agent_log,
             cloud: Mutex::default(),
             cloud_connected: AtomicBool::new(false),
@@ -246,6 +269,11 @@ impl Daemon {
         }
         if role == Role::Desktop && settings.update_check != Some(false) {
             tokio::spawn(daily_update_check(me.home.clone(), Arc::downgrade(&me)));
+        }
+        if role == Role::Desktop {
+            tokio::spawn(crate::stats::daily(me.home.clone(), Arc::downgrade(&me)));
+            tokio::spawn(watch_lan_pairing(Arc::downgrade(&me)));
+            tokio::spawn(accept_pairings(Arc::downgrade(&me)));
         }
         if let Some(server) = me.inst.server() {
             server.enable_media(me.home.media_dir());
@@ -402,7 +430,7 @@ impl Daemon {
     /// Sets this device's name and tells the connected devices.
     async fn set_name(&self, raw: &str) -> Result<Response, String> {
         let name = crate::devices::clean_name(raw).ok_or("the name is empty")?;
-        let _edit = self.edit.lock().await;
+        let _edit = self.edit("renaming this device").await?;
         let mut s = Settings::load(&self.home).map_err(|e| e.to_string())?;
         s.name = Some(name.clone());
         s.save(&self.home).map_err(|e| e.to_string())?;
@@ -414,7 +442,7 @@ impl Daemon {
     /// `devices.toml`, so paths keep working while they are offline.
     async fn save_learned_names(&self) {
         let learned = self.inst.learned_names();
-        let _edit = self.edit.lock().await;
+        let _edit = self.edit_wait("saving device names").await;
         let file = self.home.devices_file();
         let Ok(book) = DeviceBook::load(&file) else {
             return;
@@ -434,6 +462,94 @@ impl Daemon {
     fn refresh_self_name(&self) {
         if self.role == Role::Desktop {
             self.inst.set_self_name(Some(self.computer_name()));
+        }
+    }
+
+    /// Opens the pairing window for [`crate::pair::WINDOW`] (ADR 0086).
+    fn pair_open(self: &Arc<Self>) {
+        let generation = self.pairing.open();
+        let name = self
+            .inst
+            .self_name()
+            .unwrap_or_else(|| self.computer_name());
+        self.inst.node().set_pairing(Some(&name));
+        tracing::info!("pairing window open");
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            tokio::time::sleep(crate::pair::WINDOW).await;
+            if let Some(d) = weak.upgrade() {
+                d.pair_close(Some(generation));
+            }
+        });
+        self.pair_dial();
+    }
+
+    /// Closes the pairing window (if `generation` is still current).
+    fn pair_close(&self, generation: Option<u64>) {
+        if self.pairing.close(generation) {
+            self.inst.node().set_pairing(None);
+            tracing::info!("pairing window closed");
+        }
+    }
+
+    /// Dials the devices on the LAN that are pairing too.
+    fn pair_dial(self: &Arc<Self>) {
+        let me = self.inst.id();
+        let known = self.inst.devices();
+        for key in self.pairing.to_dial(&me, |k| known.by_key(k).is_some()) {
+            let d = Arc::clone(self);
+            tokio::spawn(async move {
+                match d.inst.node().dial_pair(key).await {
+                    Ok(conn) => d.pair_with(conn, true).await,
+                    Err(e) => {
+                        tracing::info!(peer = %key.fmt_short(), error = %e, "cannot reach a pairing device");
+                        d.pairing.untry(&key);
+                    }
+                }
+            });
+        }
+    }
+
+    /// Runs one pairing; adds the other device when both accepted.
+    async fn pair_with(self: Arc<Self>, conn: iroh::endpoint::Connection, dialer: bool) {
+        let key = conn.remote_id();
+        if !self.pairing.begin(&key) {
+            conn.close(0u32.into(), b"busy");
+            return;
+        }
+        let me = self
+            .inst
+            .self_name()
+            .unwrap_or_else(|| self.computer_name());
+        let mut offer = None;
+        let result = crate::pair::run(conn, dialer, &self.inst.id(), &me, |peer| {
+            let (id, rx) = self.pairing.offer(peer);
+            offer = Some(id);
+            rx
+        })
+        .await;
+        if let Some(id) = offer {
+            self.pairing.done(id);
+        }
+        self.pairing.end(&key);
+        match result {
+            Ok(Some(peer)) => {
+                match self
+                    .add_device(peer.name.clone(), &key.to_string(), &[])
+                    .await
+                {
+                    Ok(()) => {
+                        tracing::info!(peer = %key.fmt_short(), name = %peer.name, "paired");
+                        self.pair_close(None);
+                    }
+                    Err(e) => tracing::warn!(error = %e, "paired, but cannot add the device"),
+                }
+            }
+            Ok(None) => tracing::info!(peer = %key.fmt_short(), "pairing declined"),
+            Err(e) => {
+                tracing::info!(peer = %key.fmt_short(), error = %e, "pairing failed");
+                self.pairing.untry(&key);
+            }
         }
     }
 
@@ -697,7 +813,7 @@ impl Daemon {
     }
 
     async fn set_access(&self, device: &str, to: Access) -> Result<Vec<DeviceAccess>, String> {
-        let _edit = self.edit.lock().await;
+        let _edit = self.edit("changing what a device may do").await?;
         let list = self.access_list().await?;
         let found: Vec<&DeviceAccess> = match list.iter().find(|d| d.id == device) {
             Some(d) => vec![d],
@@ -851,6 +967,37 @@ impl Daemon {
     ///
     /// Also when no cache is open (it failed to open, or is off): the files
     /// and the key of the configured folder go all the same.
+    /// Starts an edit, waiting at most [`EDIT_WAIT`] for the one in
+    /// progress: a stuck edit then shows as an error naming it, instead of
+    /// every later change hanging without a word.
+    async fn edit(
+        &self,
+        what: &'static str,
+    ) -> Result<tokio::sync::MutexGuard<'_, &'static str>, String> {
+        match tokio::time::timeout(EDIT_WAIT, self.edit.lock()).await {
+            Ok(mut g) => {
+                *g = what;
+                *lock(&self.editing) = what;
+                Ok(g)
+            }
+            Err(_) => {
+                let busy = *lock(&self.editing);
+                tracing::error!(waiting = what, busy, "an edit is stuck");
+                Err(format!(
+                    "Hopdir is still busy {busy}; try again, or restart Hopdir if this stays"
+                ))
+            }
+        }
+    }
+
+    /// Starts an edit for background work, which may wait.
+    async fn edit_wait(&self, what: &'static str) -> tokio::sync::MutexGuard<'_, &'static str> {
+        let mut g = self.edit.lock().await;
+        *g = what;
+        *lock(&self.editing) = what;
+        g
+    }
+
     async fn wipe_cache(&self) {
         let settings = Settings::load(&self.home).ok();
         let dir = match self.inst.cache() {
@@ -1019,6 +1166,11 @@ impl Daemon {
                         tracing::info!(connected = up, "coordinator channel");
                     }
                     SyncEvent::Devices(list) => {
+                        {
+                            let mut cloud = lock(&d.cloud);
+                            cloud.plan.clone_from(&list.plan);
+                            cloud.ended = None;
+                        }
                         if !relay_fixed && list.relay != relay {
                             relay.clone_from(&list.relay);
                             d.use_relay(relay.as_deref()).await;
@@ -1029,6 +1181,15 @@ impl Daemon {
                         {
                             tracing::warn!(error = %e, "cannot save the account's devices");
                         }
+                    }
+                    SyncEvent::Ended(why) => {
+                        // The home network keeps working: the account's
+                        // devices stay known at their last addresses.
+                        tracing::warn!(reason = %why, "the server refuses this account");
+                        d.cloud_connected.store(false, Ordering::Relaxed);
+                        let mut cloud = lock(&d.cloud);
+                        cloud.plan = None;
+                        cloud.ended = Some(why);
                     }
                     SyncEvent::Revoked => {
                         tracing::warn!("this device was removed from the account; signed out");
@@ -1084,6 +1245,8 @@ impl Daemon {
             cloud.keys.clear();
             cloud.seen.clear();
             cloud.clients.clear();
+            cloud.plan = None;
+            cloud.ended = None;
         }
         self.refresh_self_name();
         self.cloud_connected.store(false, Ordering::Relaxed);
@@ -1098,26 +1261,36 @@ impl Daemon {
         name: Option<String>,
         events: &Events,
     ) -> Result<Response, String> {
-        let _edit = self.edit.lock().await;
-        if let Some(a) = &lock(&self.cloud).account {
-            return Err(format!(
-                "already signed in as {} on {}; run `hopdir logout` first",
-                a.email, a.server
-            ));
-        }
-        let server = server.unwrap_or_else(|| DEFAULT_SERVER.to_owned());
-        let name = name.unwrap_or_else(crate::devices::default_name);
-        let c = coord::Coordinator::new(&server);
-        let account = c
-            .login(&self.key, &name, |s| {
-                events.send(Event::LoginCode {
-                    code: s.user_code.clone(),
-                    url: s.verification_uri.clone(),
-                    url_complete: s.verification_uri_complete.clone(),
-                });
+        let signed_in = || {
+            lock(&self.cloud).account.as_ref().map(|a| {
+                format!(
+                    "already signed in as {} on {}; run `hopdir logout` first",
+                    a.email, a.server
+                )
             })
-            .await
-            .map_err(|e| e.to_string())?;
+        };
+        if let Some(e) = signed_in() {
+            return Err(e);
+        }
+        // Waiting for the code to be approved can take minutes: it must not
+        // hold the edit lock, or every other change waits with it.
+        if self.logging_in.swap(true, Ordering::SeqCst) {
+            return Err("a sign-in is already waiting for its code to be approved".into());
+        }
+        // Cleared also when the caller goes away and this is dropped.
+        struct Waiting<'a>(&'a AtomicBool);
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+        let waiting = Waiting(&self.logging_in);
+        let account = self.login_wait(server, name, events).await?;
+        drop(waiting);
+        let _edit = self.edit("signing in").await?;
+        if let Some(e) = signed_in() {
+            return Err(e);
+        }
         account
             .save(&self.home)
             .map_err(|e| format!("cannot save account.toml: {e}"))?;
@@ -1127,13 +1300,36 @@ impl Daemon {
             server: account.server.clone(),
             device_name: account.device_name.clone(),
             connected: false,
+            plan: None,
+            ended: None,
         };
         self.start_cloud(account);
         Ok(Response::LoggedIn(info))
     }
 
+    /// Asks the server for a sign-in code and waits until it is approved.
+    async fn login_wait(
+        &self,
+        server: Option<String>,
+        name: Option<String>,
+        events: &Events,
+    ) -> Result<Account, String> {
+        let server = server.unwrap_or_else(|| DEFAULT_SERVER.to_owned());
+        let name = name.unwrap_or_else(crate::devices::default_name);
+        let c = coord::Coordinator::new(&server);
+        c.login(&self.key, &name, |s| {
+            events.send(Event::LoginCode {
+                code: s.user_code.clone(),
+                url: s.verification_uri.clone(),
+                url_complete: s.verification_uri_complete.clone(),
+            });
+        })
+        .await
+        .map_err(|e| e.to_string())
+    }
+
     async fn logout(&self) -> Result<Response, String> {
-        let _edit = self.edit.lock().await;
+        let _edit = self.edit("signing out").await?;
         let Some(account) = lock(&self.cloud).account.clone() else {
             return Err("not signed in".into());
         };
@@ -1216,7 +1412,7 @@ impl Daemon {
 
     /// Pauses or resumes (ADR 0033).
     async fn set_paused(&self, on: bool) -> Result<Response, String> {
-        let _edit = self.edit.lock().await;
+        let _edit = self.edit("pausing").await?;
         if self.paused.swap(on, Ordering::SeqCst) == on {
             return Ok(Response::Done);
         }
@@ -1227,7 +1423,7 @@ impl Daemon {
     /// Sets the cache size and saves it; 0 turns the cache off and deletes
     /// it, a size from 0 opens a new one.
     async fn set_cache_size(&self, mib: u64) -> Result<Response, String> {
-        let _edit = self.edit.lock().await;
+        let _edit = self.edit("resizing the cache").await?;
         let mut settings = Settings::load(&self.home).map_err(|e| e.to_string())?;
         settings.cache_mib = Some(mib);
         settings.save(&self.home).map_err(|e| e.to_string())?;
@@ -1251,11 +1447,14 @@ impl Daemon {
     }
 
     fn account_info(&self) -> Option<AccountInfo> {
-        lock(&self.cloud).account.as_ref().map(|a| AccountInfo {
+        let cloud = lock(&self.cloud);
+        cloud.account.as_ref().map(|a| AccountInfo {
             email: a.email.clone(),
             server: a.server.clone(),
             device_name: a.device_name.clone(),
             connected: self.cloud_connected.load(Ordering::Relaxed),
+            plan: cloud.plan.clone(),
+            ended: cloud.ended.clone(),
         })
     }
 
@@ -1265,7 +1464,7 @@ impl Daemon {
             None => crate::mount::default_mount_point()
                 .ok_or("no home folder; give the folder to mount on")?,
         };
-        let _edit = self.edit.lock().await;
+        let _edit = self.edit("mounting the drive").await?;
         let mut slot = self.mounted.lock().await;
         if let Some(m) = slot.as_ref() {
             return if m.path() == path {
@@ -1294,7 +1493,7 @@ impl Daemon {
     }
 
     async fn unmount(&self) -> Result<Response, String> {
-        let _edit = self.edit.lock().await;
+        let _edit = self.edit("unmounting the drive").await?;
         let Settings { mount: saved, .. } =
             Settings::load(&self.home).map_err(|e| e.to_string())?;
         if saved.is_some() {
@@ -1328,8 +1527,23 @@ impl Daemon {
             shares: self.inst.server().map_or(0, |s| s.shares().len()),
             devices: self.device_infos(),
             keep_awake: lock(&self.keep_awake).is_some(),
+            stats_off: !crate::stats::enabled(&Settings::load(&self.home).unwrap_or_default()),
+            pairing: self.pairing.left().map(|left| hopdir_ipc::PairingStatus {
+                seconds_left: left.as_secs(),
+                offers: self
+                    .pairing
+                    .offers()
+                    .into_iter()
+                    .map(|o| hopdir_ipc::PairOffer {
+                        id: o.id,
+                        name: o.peer.name,
+                        device_id: o.peer.key.to_string(),
+                        code: o.peer.code,
+                    })
+                    .collect(),
+            }),
             log_file: self.log_file.as_ref().map(|p| p.display().to_string()),
-            account: self.account_info(),
+            account: self.account_info().map(Box::new),
             cache: self.cache_info(),
             mount: self
                 .mounted
@@ -1385,7 +1599,7 @@ impl Daemon {
             Some(n) => n,
             None => crate::devices::placeholder_name(&key),
         };
-        let _edit = self.edit.lock().await;
+        let _edit = self.edit("adding a device").await?;
         let mut book = DeviceBook::load(&self.home.devices_file()).map_err(|e| e.to_string())?;
         book.insert(Device { name, key, addrs })
             .map_err(|e| e.to_string())?;
@@ -1395,9 +1609,14 @@ impl Daemon {
     }
 
     async fn remove_device(&self, name: &str) -> Result<bool, String> {
-        let _edit = self.edit.lock().await;
+        let _edit = self.edit("removing a device").await?;
         let mut book = DeviceBook::load(&self.home.devices_file()).map_err(|e| e.to_string())?;
-        let existed = book.remove(name).is_some();
+        // The list shows the name a device gave itself, which can differ
+        // from the one it was added with until that is saved: find it by
+        // its key then.
+        let shown = self.inst.devices().get(name).map(|d| d.key);
+        let existed =
+            book.remove(name).is_some() || shown.is_some_and(|k| book.remove_key(&k).is_some());
         if existed {
             book.save(&self.home.devices_file())
                 .map_err(|e| e.to_string())?;
@@ -1536,7 +1755,7 @@ async fn recheck_missing_shares(alive: std::sync::Weak<Daemon>) {
         if !back {
             continue;
         }
-        let _edit = d.edit.lock().await;
+        let _edit = d.edit_wait("serving a folder that came back").await;
         match d.reload_shares().await {
             Ok(()) => tracing::info!("a missing shared folder is back; serving it again"),
             Err(e) => tracing::warn!(error = %e, "cannot reload the shares"),
@@ -1677,7 +1896,7 @@ impl Daemon {
                 })
                 .map_err(|e| e.to_string()),
             Request::Share { path, name } => {
-                let _edit = self.edit.lock().await;
+                let _edit = self.edit("sharing a folder").await?;
                 // Other computers' files are theirs to share, and sharing
                 // the mount would show it inside itself.
                 if let Some(m) = self.mounted.lock().await.as_ref()
@@ -1697,7 +1916,7 @@ impl Daemon {
                 }
             }
             Request::Unshare { name } => {
-                let _edit = self.edit.lock().await;
+                let _edit = self.edit("unsharing a folder").await?;
                 match sharing::remove_share(&self.home, &name) {
                     Ok(existed) => self
                         .reload_shares()
@@ -1774,7 +1993,7 @@ impl Daemon {
                 .map(|devices| Response::Access { devices }),
             Request::SetName { name } => self.set_name(&name).await,
             Request::SetKeepAwake { on } => {
-                let _edit = self.edit.lock().await;
+                let _edit = self.edit("changing keep-awake").await?;
                 let saved = Settings::load(&self.home).and_then(|mut s| {
                     s.keep_awake = on;
                     s.save(&self.home)
@@ -1783,6 +2002,31 @@ impl Daemon {
                     (Err(e), _) => Err(e.to_string()),
                     (Ok(()), Some(e)) => Err(format!("saved, but cannot keep awake now: {e}")),
                     (Ok(()), None) => Ok(Response::Done),
+                }
+            }
+            Request::SetStats { on } => {
+                let _edit = self.edit("changing counting").await?;
+                Settings::load(&self.home)
+                    .and_then(|mut s| {
+                        s.stats = (!on).then_some(false);
+                        s.save(&self.home)
+                    })
+                    .map(|()| Response::Done)
+                    .map_err(|e| e.to_string())
+            }
+            Request::PairStart => {
+                self.pair_open();
+                Ok(Response::Done)
+            }
+            Request::PairStop => {
+                self.pair_close(None);
+                Ok(Response::Done)
+            }
+            Request::PairAnswer { id, accept } => {
+                if self.pairing.answer(id, accept) {
+                    Ok(Response::Done)
+                } else {
+                    Err("that pairing offer is gone; open the pairing window again".to_owned())
                 }
             }
             Request::SetPaused { on } => self.set_paused(on).await,
@@ -1861,12 +2105,47 @@ impl Daemon {
         new.copy_dirs.sort();
         new.copy_dirs.dedup();
         {
-            let _edit = self.edit.lock().await;
+            let _edit = self.edit("changing what AI agents may see").await?;
             let mut settings = Settings::load(&self.home).map_err(|e| e.to_string())?;
             settings.agents = new;
             settings.save(&self.home).map_err(|e| e.to_string())?;
         }
         self.agents_reply()
+    }
+}
+
+/// Follows which devices on the LAN are pairing, and dials them while our
+/// pairing window is open (ADR 0086).
+async fn watch_lan_pairing(weak: std::sync::Weak<Daemon>) {
+    use futures_util::StreamExt;
+    let Some(d) = weak.upgrade() else { return };
+    let Some(mut events) = d.inst.node().lan_events().await else {
+        return;
+    };
+    drop(d);
+    while let Some(e) = events.next().await {
+        let Some(d) = weak.upgrade() else { return };
+        d.pairing.seen(&e);
+        d.pair_dial();
+    }
+}
+
+/// Takes pairing connections while the window is open (ADR 0086).
+async fn accept_pairings(weak: std::sync::Weak<Daemon>) {
+    loop {
+        let Some(d) = weak.upgrade() else { return };
+        let node = d.inst.node().clone();
+        drop(d);
+        let Some(conn) = node.accept_pair().await else {
+            return;
+        };
+        let Some(d) = weak.upgrade() else { return };
+        let known = d.inst.devices().by_key(&conn.remote_id()).is_some();
+        if d.pairing.left().is_none() || known {
+            conn.close(0u32.into(), b"not pairing");
+            continue;
+        }
+        tokio::spawn(d.pair_with(conn, false));
     }
 }
 

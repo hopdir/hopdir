@@ -48,6 +48,56 @@ pub struct Config {
     /// The phone gateway (ADR 0035).
     #[serde(default)]
     pub gateway: GatewayConfig,
+    /// Charging for the use of this server (ADR 0083); off by default.
+    #[serde(default)]
+    pub billing: BillingConfig,
+    /// Counting installations (ADR 0085); off by default.
+    #[serde(default)]
+    pub stats: StatsConfig,
+}
+
+/// Counting installations (ADR 0085): official releases send a random
+/// installation id, the system and the version to `api.hopdir.com`. Only
+/// that server needs this; elsewhere `POST /v1/stats` answers 404.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StatsConfig {
+    /// Accept and store the pings.
+    #[serde(default)]
+    pub collect: bool,
+}
+
+/// Charging for the use of this server (ADR 0083). Off unless `enabled`:
+/// self-hosted servers check nothing. When on, a new account gets a free
+/// trial, then needs a subscription (`paid_until`, set with
+/// `hopdir-server user paid`) to use the device API, the relay and the
+/// phone gateway. The home network works without the server either way.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BillingConfig {
+    /// Charge for the use of this server.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Days of free use after an account is created.
+    #[serde(default = "default_trial_days")]
+    pub trial_days: u32,
+    /// Where people subscribe or manage their subscription, shown to them.
+    #[serde(default)]
+    pub manage_url: Option<String>,
+}
+
+impl Default for BillingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            trial_days: default_trial_days(),
+            manage_url: None,
+        }
+    }
+}
+
+fn default_trial_days() -> u32 {
+    14
 }
 
 /// The phone gateway: the server reaches the user's computers for their

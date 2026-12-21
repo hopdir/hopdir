@@ -172,6 +172,7 @@ mod tests {
             you: "d".into(),
             devices: Vec::new(),
             relay: Some("https://relay".into()),
+            plan: None,
         };
         a.save_devices(&home, &list).unwrap();
         assert_eq!(a.saved_devices(&home), Some(list));

@@ -609,6 +609,12 @@ pub async fn devices_page(State(app): State<App>, headers: HeaderMap) -> Page {
         .device_list(&s.account.id, &s.account.email, "")
         .await?;
     let mut body = format!("<p class=muted>Signed in as {}.</p>", esc(&s.account.email));
+    let access =
+        crate::billing::access(&app.store, &app.config.billing, &s.account.id, crate::now())
+            .await?;
+    if let Some(line) = plan_line(&access) {
+        body.push_str(&line);
+    }
     if list.devices.is_empty() {
         body.push_str("<p>No devices yet. Run <code>hopdir login</code> on a computer.</p>");
     } else {
@@ -640,6 +646,38 @@ pub async fn devices_page(State(app): State<App>, headers: HeaderMap) -> Page {
         s.csrf
     );
     Ok(page("Your devices", &body))
+}
+
+/// The account's trial or subscription, for the devices page (ADR 0083).
+fn plan_line(access: &crate::billing::Access) -> Option<String> {
+    use crate::billing::Access;
+    use hopdir_proto::coord::PlanState;
+    let link = |url: &Option<String>, text: &str| {
+        url.as_deref()
+            .map(|u| format!(" <a href='{}'>{text}</a>", esc(u)))
+            .unwrap_or_default()
+    };
+    match access {
+        Access::Free => None,
+        Access::Ended(why) => Some(format!("<p class=err>{}.</p>", esc(why))),
+        Access::Plan(p) => {
+            let days = p
+                .until
+                .map(|u| ((u - crate::now()).max(0) + 86_399) / 86_400)
+                .unwrap_or_default();
+            Some(match p.state {
+                PlanState::Trial => format!(
+                    "<p>Free trial: {days} {} left.{}</p>",
+                    if days == 1 { "day" } else { "days" },
+                    link(&p.manage_url, "Subscribe")
+                ),
+                PlanState::Paid => format!(
+                    "<p>Subscription active.{}</p>",
+                    link(&p.manage_url, "Manage")
+                ),
+            })
+        }
+    }
 }
 
 #[derive(Deserialize)]

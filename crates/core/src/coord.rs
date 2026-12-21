@@ -255,6 +255,10 @@ pub enum SyncEvent {
     Devices(DeviceList),
     /// This device was revoked: it is signed out.
     Revoked,
+    /// The account's trial or subscription on this server has ended (ADR
+    /// 0083): the server's reason. The channel is retried now and then, so
+    /// it comes back once the account is paid.
+    Ended(String),
 }
 
 /// How long without any message (the server pings every 2 s) before the
@@ -287,6 +291,14 @@ pub async fn sync(
                 return;
             }
             Ok(Done::Closed) => return,
+            Ok(Done::Ended(why)) => {
+                if events.send(SyncEvent::Ended(why)).is_err() {
+                    return;
+                }
+                failures = 0;
+                tokio::time::sleep(RETRY_ENDED).await;
+                continue;
+            }
             Err(e) => {
                 if events.send(SyncEvent::Connected(false)).is_err() {
                     return;
@@ -309,10 +321,14 @@ pub async fn sync(
 }
 
 const GONE: &str = "revoked";
+const UNPAID: &str = "payment required";
+/// How often a device whose account's plan has ended asks again.
+const RETRY_ENDED: Duration = Duration::from_secs(600);
 
 enum Done {
     Revoked,
     Closed,
+    Ended(String),
 }
 
 async fn sync_once(
@@ -335,11 +351,23 @@ async fn sync_once(
             tokio_websockets::Error::Upgrade(
                 tokio_websockets::upgrade::Error::DidNotSwitchProtocols(401),
             ) => GONE.to_owned(),
+            // The account's trial or subscription has ended (ADR 0083).
+            tokio_websockets::Error::Upgrade(
+                tokio_websockets::upgrade::Error::DidNotSwitchProtocols(402),
+            ) => UNPAID.to_owned(),
             e => e.to_string(),
         });
     let mut ws = match ws {
         Ok((ws, _)) => ws,
         Err(e) if e == GONE => return Ok(Done::Revoked),
+        Err(e) if e == UNPAID => {
+            // The upgrade answer has no body; the list call says why.
+            return match coord.devices(token).await {
+                Err(CoordError::Refused(why)) => Ok(Done::Ended(why)),
+                Err(e) => Err(e.to_string()),
+                Ok(_) => Err("the server refused the event channel".into()),
+            };
+        }
         Err(e) => return Err(e),
     };
     let mut sent = presence_of(node);

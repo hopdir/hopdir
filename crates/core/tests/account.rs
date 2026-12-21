@@ -18,9 +18,13 @@ use hopdir_core::{
 const EMAIL: &str = "owner@example.com";
 
 async fn coordinator(dir: &std::path::Path) -> Coordinator {
+    coordinator_with(dir, "").await
+}
+
+async fn coordinator_with(dir: &std::path::Path, extra: &str) -> Coordinator {
     let db = format!("sqlite://{}?mode=rwc", dir.join("coord.db").display());
     let config = Config::parse(&format!(
-        "public_url = \"http://127.0.0.1\"\nlisten = \"127.0.0.1:0\"\ndatabase = '{db}'\n[sign_in]\nlocal = true\n"
+        "public_url = \"http://127.0.0.1\"\nlisten = \"127.0.0.1:0\"\ndatabase = '{db}'\n[sign_in]\nlocal = true\n{extra}"
     ))
     .unwrap();
     let store = Store::open(&config.database).await.unwrap();
@@ -436,4 +440,97 @@ async fn account_devices_stay_reachable_without_the_server() {
     lap.task.await.unwrap().unwrap();
     dc.call(Request::Stop).await.unwrap();
     desk.task.await.unwrap().unwrap();
+}
+
+/// On a server that charges (ADR 0083), a device whose account's trial has
+/// ended says so in its status, and connects again once the account is paid
+/// (here: at once, as the next retry would).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ended_trial_shows_in_the_status() {
+    let dirs = tempfile::tempdir().unwrap();
+    let coord = coordinator_with(
+        dirs.path(),
+        "[billing]\nenabled = true\ntrial_days = 0\nmanage_url = \"https://hopdir.com/pricing\"\n",
+    )
+    .await;
+    let (lap, lc) = start(Home::at(dirs.path().join("lap"))).await;
+    login(&coord, &lc, "lap").await;
+    let (why, _) = until(
+        "the ended trial in the status",
+        Duration::from_secs(10),
+        async || match lc.call(Request::Status).await.unwrap() {
+            Response::Status(s) => s.account.and_then(|a| a.ended),
+            r => panic!("{r:?}"),
+        },
+    )
+    .await;
+    assert!(
+        why.contains("free trial") && why.contains("hopdir.com/pricing"),
+        "{why}"
+    );
+    let a = match lc.call(Request::Status).await.unwrap() {
+        Response::Status(s) => s.account.unwrap(),
+        r => panic!("{r:?}"),
+    };
+    assert!(!a.connected && a.plan.is_none());
+    drop(lap);
+    coord.shutdown().await;
+}
+
+/// A sign-in waiting for its code to be approved holds nothing up: other
+/// changes, such as adding a device, go through at once (they waited up to
+/// ten minutes before).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_waiting_sign_in_blocks_no_change() {
+    let dirs = tempfile::tempdir().unwrap();
+    let coord = coordinator(dirs.path()).await;
+    let (lap, lc) = start(Home::at(dirs.path().join("lap"))).await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let waiting = lc.call_with_events(
+        Request::Login {
+            server: Some(format!("http://{}", coord.addr())),
+            name: Some("lap".into()),
+        },
+        move |e| {
+            if let Event::LoginCode { code, .. } = e {
+                let _ = tx.send(code);
+            }
+        },
+    );
+    let check = async {
+        rx.recv().await.unwrap();
+        let other = Client::connect(lap.home.dir()).await.unwrap();
+        // Any valid device id.
+        let key = "e36ac0bc42a6d98a8a4a43f3385062814d6afdb9a17144c4ff65ebe17d5ecdd8".to_owned();
+        let t = Instant::now();
+        let r = tokio::time::timeout(
+            Duration::from_secs(5),
+            other.call(Request::AddDevice {
+                name: "desk".into(),
+                id: key,
+                addrs: Vec::new(),
+            }),
+        )
+        .await
+        .expect("adding a device waited for the sign-in");
+        assert!(r.is_ok(), "{r:?}");
+        assert!(t.elapsed() < Duration::from_secs(5));
+        // A second sign-in at the same time is refused, not queued.
+        let second = other
+            .call(Request::Login {
+                server: Some(format!("http://{}", coord.addr())),
+                name: Some("lap".into()),
+            })
+            .await;
+        assert!(
+            format!("{second:?}").contains("already waiting"),
+            "{second:?}"
+        );
+    };
+    tokio::select! {
+        r = waiting => panic!("the sign-in ended first: {r:?}"),
+        () = check => {}
+    }
+    drop(lap);
+    coord.shutdown().await;
 }

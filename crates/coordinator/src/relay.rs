@@ -1,7 +1,8 @@
 //! The embedded iroh relay (README §5.6): the encrypted fallback path when
 //! two devices cannot reach each other directly. It carries only end-to-end
 //! encrypted QUIC packets. By default only devices registered on this server
-//! may use it.
+//! may use it, and on a server that charges (ADR 0083) only while their
+//! account's trial or subscription lasts.
 
 use std::{net::SocketAddr, sync::Arc};
 
@@ -10,7 +11,8 @@ use iroh_relay::server::{
 };
 
 use crate::{
-    config::{RelayConfig, TlsFiles},
+    billing,
+    config::{BillingConfig, RelayConfig, TlsFiles},
     store::Store,
 };
 
@@ -21,13 +23,24 @@ pub struct Relay {
 }
 
 #[derive(Debug)]
-struct RegisteredOnly(Store);
+struct RegisteredOnly(Store, BillingConfig);
 
 impl AccessControl for RegisteredOnly {
     async fn on_connect(&self, request: &ClientRequest) -> Access {
         let key = request.endpoint_id().to_string();
         match self.0.device_by_key(&key).await {
-            Ok(Some(_)) => Access::Allow,
+            Ok(Some(d)) => {
+                match billing::access(&self.0, &self.1, &d.account_id, crate::now()).await {
+                    Ok(a) if a.allowed() => Access::Allow,
+                    Ok(_) => Access::Deny {
+                        reason: Some("this account's trial or subscription has ended".into()),
+                    },
+                    Err(e) => {
+                        tracing::warn!(error = %e, "relay plan check failed");
+                        Access::Deny { reason: None }
+                    }
+                }
+            }
             Ok(None) => Access::Deny {
                 reason: Some("not a device of this server".into()),
             },
@@ -56,10 +69,14 @@ fn load_tls(files: &TlsFiles) -> Result<rustls::ServerConfig, String> {
 
 impl Relay {
     /// Starts the relay described by `c`.
-    pub async fn start(c: &RelayConfig, store: Store) -> Result<Self, String> {
+    pub async fn start(
+        c: &RelayConfig,
+        store: Store,
+        billing: BillingConfig,
+    ) -> Result<Self, String> {
         let mut relay = rs::RelayConfig::new(c.http_bind);
         if c.registered_devices_only {
-            relay.access = Arc::new(RegisteredOnly(store));
+            relay.access = Arc::new(RegisteredOnly(store, billing));
         }
         let mut cfg = rs::ServerConfig::default();
         if let Some(t) = &c.tls {

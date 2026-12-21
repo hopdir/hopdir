@@ -2002,6 +2002,7 @@ dependencies = [
  "clap",
  "hopdir-ipc",
  "hopdir-mcp",
+ "hopdir-proto",
  "serde",
  "serde_json",
  "tokio",
@@ -2137,6 +2138,7 @@ name = "hopdir-net"
 version = "0.1.12"
 dependencies = [
  "bytes",
+ "futures-util",
  "hopdir-proto",
  "iroh",
  "iroh-mdns-address-lookup",

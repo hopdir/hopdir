@@ -8,6 +8,7 @@
 
 pub mod api;
 pub mod auth;
+pub mod billing;
 pub mod config;
 pub mod gateway;
 pub mod presence;
@@ -84,6 +85,8 @@ pub struct AppInner {
     /// The phone gateway, if on (ADR 0035).
     pub gateway: Option<Arc<gateway::Gateways>>,
     attempts: web::Attempts,
+    /// New installation ids per address in the current hour (ADR 0085).
+    pub(crate) new_installs: api::NewInstalls,
 }
 
 /// Cheap handle to the shared state.
@@ -111,7 +114,11 @@ impl App {
         }
         let github = s.github.as_ref().map(auth::GitHub::new).transpose()?;
         let mailer = s.email.as_ref().map(auth::Mailer::new).transpose()?;
-        let presence = presence::Presence::new(store.clone(), config.relay.url.clone());
+        let presence = presence::Presence::new(
+            store.clone(),
+            config.relay.url.clone(),
+            config.billing.clone(),
+        );
         let gateway = if config.gateway.enabled {
             Some(Arc::new(
                 gateway::Gateways::new(&config.gateway).map_err(StartError::Gateway)?,
@@ -128,6 +135,7 @@ impl App {
             github,
             mailer,
             attempts: web::Attempts::default(),
+            new_installs: api::NewInstalls::default(),
             store,
             config,
         })))
@@ -166,6 +174,7 @@ impl App {
             mailer: a.mailer.clone(),
             gateway: a.gateway.clone(),
             attempts: web::Attempts::default(),
+            new_installs: api::NewInstalls::default(),
         })
     }
 
@@ -207,6 +216,7 @@ impl App {
             .route("/v1/devices/{id}/revoke", post(api::revoke_device))
             .route("/v1/logout", post(api::logout))
             .route("/v1/events", get(api::events))
+            .route("/v1/stats", post(api::stats))
             .route("/v1/app/login/start", post(gateway::login_start))
             .route("/v1/app/login/poll", post(gateway::login_poll))
             .route("/v1/app/login/apple", post(gateway::login_apple))
@@ -278,9 +288,13 @@ impl Coordinator {
     pub async fn start_app(app: App) -> Result<Self, StartError> {
         let relay = if app.config.relay.enabled {
             Some(
-                relay::Relay::start(&app.config.relay, app.store.clone())
-                    .await
-                    .map_err(StartError::Relay)?,
+                relay::Relay::start(
+                    &app.config.relay,
+                    app.store.clone(),
+                    app.config.billing.clone(),
+                )
+                .await
+                .map_err(StartError::Relay)?,
             )
         } else {
             None

@@ -26,6 +26,32 @@ use crate::{
 /// mDNS service name, so Hopdir devices only see each other on the LAN.
 pub const MDNS_SERVICE: &str = "hopdir";
 
+/// ALPN of pairing connections (ADR 0086): accepted from any device while
+/// the pairing window is open, and used for nothing but pairing.
+pub const PAIR_ALPN: &[u8] = b"hopdir/pair/1";
+
+/// What a device on the LAN announces while its pairing window is open:
+/// this prefix and its name.
+const PAIR_PREFIX: &str = "pair:";
+
+/// A device seen on the LAN by mDNS.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LanEvent {
+    /// Seen, or its announcement changed. `pairing` is its name while its
+    /// pairing window is open.
+    Seen {
+        /// The device.
+        key: PublicKey,
+        /// Its name, while it is pairing.
+        pairing: Option<String>,
+    },
+    /// No longer seen.
+    Gone {
+        /// The device.
+        key: PublicKey,
+    },
+}
+
 /// How long the handshake may take once QUIC is up.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -90,6 +116,10 @@ struct NodeInner {
     /// Relays in use (iroh does not list them).
     relays: Mutex<Vec<iroh::RelayUrl>>,
     incoming: tokio::sync::Mutex<mpsc::Receiver<Result<PeerConnection, ConnectError>>>,
+    /// Incoming pairing connections (ADR 0086).
+    pairs: tokio::sync::Mutex<mpsc::Receiver<Connection>>,
+    /// LAN discovery, when on.
+    mdns: Option<MdnsAddressLookup>,
     tasks: Vec<JoinHandle<()>>,
 }
 
@@ -153,7 +183,7 @@ impl Node {
         // publishing; nothing reaches third-party infrastructure (ADR 0018).
         let mut builder = Endpoint::builder(presets::Minimal)
             .secret_key(config.key.secret().clone())
-            .alpns(vec![ALPN.to_vec()])
+            .alpns(vec![ALPN.to_vec(), PAIR_ALPN.to_vec()])
             .hooks(AllowHook(config.allow.clone()))
             .transport_config(transport)
             .address_lookup(memory.clone());
@@ -192,23 +222,34 @@ impl Node {
                 .map_err(|e| BindError::Config(e.to_string()))?;
         }
 
-        if config.lan_discovery {
-            builder =
-                builder.address_lookup(MdnsAddressLookup::builder().service_name(MDNS_SERVICE));
-        }
-
         let endpoint = builder
             .bind()
             .await
             .map_err(|e| BindError::Endpoint(e.to_string()))?;
+        // Kept, to see which devices on the LAN are pairing.
+        let mdns = if config.lan_discovery {
+            let mdns = MdnsAddressLookup::builder()
+                .service_name(MDNS_SERVICE)
+                .build(endpoint.id())
+                .map_err(|e| BindError::Endpoint(e.to_string()))?;
+            endpoint
+                .address_lookup()
+                .map_err(|e| BindError::Endpoint(e.to_string()))?
+                .add(mdns.clone());
+            Some(mdns)
+        } else {
+            None
+        };
 
         let registry: Registry = Arc::default();
         let (in_tx, in_rx) = mpsc::channel(64);
+        let (pair_tx, pair_rx) = mpsc::channel(8);
         let accept_task = tokio::spawn(accept_loop(
             endpoint.clone(),
             config.offer.clone(),
             registry.clone(),
             in_tx,
+            pair_tx,
         ));
         let revoke_task = tokio::spawn(revocation_loop(config.allow.clone(), registry.clone()));
 
@@ -226,6 +267,8 @@ impl Node {
                     }
                 }),
                 incoming: tokio::sync::Mutex::new(in_rx),
+                pairs: tokio::sync::Mutex::new(pair_rx),
+                mdns,
                 tasks: vec![accept_task, revoke_task],
             }),
         })
@@ -305,6 +348,62 @@ impl Node {
     /// are reported too, so the caller can show them. `None` once the node is closed.
     pub async fn accept(&self) -> Option<Result<PeerConnection, ConnectError>> {
         self.inner.incoming.lock().await.recv().await
+    }
+
+    /// Opens the pairing window, announcing `name` on the LAN, or closes it
+    /// with `None` (ADR 0086).
+    pub fn set_pairing(&self, name: Option<&str>) {
+        self.inner.allow.set_pairing(name.is_some());
+        let data = name.and_then(|n| {
+            let mut s = format!("{PAIR_PREFIX}{n}");
+            while s.len() > iroh::address_lookup::UserData::MAX_LENGTH {
+                s.pop();
+            }
+            s.parse().ok()
+        });
+        self.inner.endpoint.set_user_data_for_address_lookup(data);
+    }
+
+    /// Devices appearing on and leaving the LAN, with whether they are
+    /// pairing. `None` without LAN discovery.
+    pub async fn lan_events(
+        &self,
+    ) -> Option<impl futures_util::Stream<Item = LanEvent> + Unpin + use<>> {
+        use futures_util::StreamExt;
+        use iroh_mdns_address_lookup::DiscoveryEvent;
+        let mdns = self.inner.mdns.as_ref()?;
+        Some(mdns.subscribe().await.filter_map(|e| {
+            std::future::ready(match e {
+                DiscoveryEvent::Discovered { endpoint_info, .. } => Some(LanEvent::Seen {
+                    key: endpoint_info.endpoint_id,
+                    pairing: endpoint_info.data.user_data().and_then(|d| {
+                        let d: &str = d.as_ref();
+                        d.strip_prefix(PAIR_PREFIX).map(str::to_owned)
+                    }),
+                }),
+                DiscoveryEvent::Expired { endpoint_id } => {
+                    Some(LanEvent::Gone { key: endpoint_id })
+                }
+                _ => None,
+            })
+        }))
+    }
+
+    /// Opens a pairing connection to `peer`. Our pairing window must be open.
+    pub async fn dial_pair(&self, peer: PublicKey) -> Result<Connection, ConnectError> {
+        self.inner
+            .endpoint
+            .connect(EndpointAddr::new(peer), PAIR_ALPN)
+            .await
+            .map_err(|e| ConnectError::Connect {
+                peer: peer.fmt_short().to_string(),
+                reason: e.to_string(),
+            })
+    }
+
+    /// The next incoming pairing connection. `None` once the node is closed.
+    pub async fn accept_pair(&self) -> Option<Connection> {
+        self.inner.pairs.lock().await.recv().await
     }
 
     /// Closes the endpoint and every connection.
@@ -391,11 +490,13 @@ async fn accept_loop(
     offer: Offer,
     registry: Registry,
     tx: mpsc::Sender<Result<PeerConnection, ConnectError>>,
+    pair_tx: mpsc::Sender<Connection>,
 ) {
     while let Some(incoming) = endpoint.accept().await {
         let offer = offer.clone();
         let registry = registry.clone();
         let tx = tx.clone();
+        let pair_tx = pair_tx.clone();
         tokio::spawn(async move {
             // The allow-list hook has already run when this resolves.
             let conn = match incoming.await {
@@ -405,6 +506,10 @@ async fn accept_loop(
                     return;
                 }
             };
+            if conn.alpn() == PAIR_ALPN {
+                let _ = pair_tx.send(conn).await;
+                return;
+            }
             let peer = conn.remote_id().fmt_short().to_string();
             let result = match tokio::time::timeout(
                 HANDSHAKE_TIMEOUT,

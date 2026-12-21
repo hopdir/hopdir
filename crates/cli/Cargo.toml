@@ -17,6 +17,7 @@ workspace = true
 
 [dependencies]
 hopdir-ipc.workspace = true
+hopdir-proto.workspace = true
 hopdir-mcp.workspace = true
 clap.workspace = true
 serde.workspace = true

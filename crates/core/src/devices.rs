@@ -121,6 +121,12 @@ impl DeviceBook {
         self.devices.remove(name)
     }
 
+    /// Removes the device with this key.
+    pub fn remove_key(&mut self, key: &PublicKey) -> Option<Device> {
+        let name = self.by_key(key)?.name.clone();
+        self.devices.remove(&name)
+    }
+
     /// A device by name.
     pub fn get(&self, name: &str) -> Option<&Device> {
         self.devices.get(name)
@@ -293,6 +299,23 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    #[test]
+    fn removed_by_key_whatever_its_name() {
+        let key: PublicKey = "e36ac0bc42a6d98a8a4a43f3385062814d6afdb9a17144c4ff65ebe17d5ecdd8"
+            .parse()
+            .unwrap();
+        let mut book = DeviceBook::default();
+        book.insert(Device {
+            name: "mac".into(),
+            key,
+            addrs: Vec::new(),
+        })
+        .unwrap();
+        assert!(book.remove_key(&key).is_some_and(|d| d.name == "mac"));
+        assert!(book.remove_key(&key).is_none());
+        assert!(book.get("mac").is_none());
+    }
 
     fn key() -> PublicKey {
         hopdir_net::DeviceKey::generate().public()

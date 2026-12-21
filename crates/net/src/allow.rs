@@ -6,7 +6,10 @@
 
 use std::{
     collections::HashSet,
-    sync::{Arc, RwLock},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use iroh::{
@@ -28,6 +31,9 @@ struct Inner {
     keys: RwLock<HashSet<PublicKey>>,
     /// Bumped on every change, so connection owners can re-check.
     generation: watch::Sender<u64>,
+    /// The pairing window is open: any device may connect to pair
+    /// (ADR 0086), and only for that.
+    pairing: AtomicBool,
 }
 
 impl Default for AllowList {
@@ -36,6 +42,7 @@ impl Default for AllowList {
             inner: Arc::new(Inner {
                 keys: RwLock::new(HashSet::new()),
                 generation: watch::Sender::new(0),
+                pairing: AtomicBool::new(false),
             }),
         }
     }
@@ -76,6 +83,17 @@ impl AllowList {
         self.bump();
     }
 
+    /// Opens or closes the pairing window: while open, any device may
+    /// connect with [`crate::PAIR_ALPN`], which only pairs.
+    pub fn set_pairing(&self, open: bool) {
+        self.inner.pairing.store(open, Ordering::SeqCst);
+    }
+
+    /// Whether the pairing window is open.
+    pub fn pairing(&self) -> bool {
+        self.inner.pairing.load(Ordering::SeqCst)
+    }
+
     /// The current keys.
     pub fn keys(&self) -> Vec<PublicKey> {
         self.read().iter().copied().collect()
@@ -114,6 +132,19 @@ pub(crate) struct AllowHook(pub AllowList);
 impl EndpointHooks for AllowHook {
     async fn after_handshake<'a>(&'a self, conn: &'a Connection) -> AfterHandshakeOutcome {
         let remote = conn.remote_id();
+        if conn.alpn() == crate::PAIR_ALPN {
+            // Pairing is separate: allowed only while its window is open,
+            // and that connection can do nothing else (ADR 0086).
+            return if self.0.pairing() {
+                AfterHandshakeOutcome::accept()
+            } else {
+                tracing::debug!(peer = %remote.fmt_short(), "refused pairing: the pairing window is closed");
+                AfterHandshakeOutcome::Reject {
+                    error_code: close_code::NOT_ALLOWED,
+                    reason: b"not pairing".to_vec(),
+                }
+            };
+        }
         if self.0.contains(&remote) {
             AfterHandshakeOutcome::accept()
         } else {
