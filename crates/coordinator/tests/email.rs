@@ -103,7 +103,10 @@ async fn email_links_sign_in_once() {
         .trim()
         .to_owned();
     let page = b.get(&link).send().await.unwrap().text().await.unwrap();
-    assert!(page.contains("Signed in as new@example.com"), "{page}");
+    assert!(
+        page.contains("Signed in as <!--email_off-->new@example.com<!--/email_off-->"),
+        "{page}"
+    );
     // A second use is refused.
     let r = reqwest::get(&link).await.unwrap();
     assert_eq!(r.status(), 410);

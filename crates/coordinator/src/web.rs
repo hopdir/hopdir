@@ -27,6 +27,13 @@ const CODE_ATTEMPTS_PER_HOUR: u32 = 20;
 /// A page or a redirect, or an error page.
 pub type Page = Result<Response, Response>;
 
+/// An email address on a page: escaped, and between the comments that tell
+/// Cloudflare's Email Address Obfuscation to leave it alone, which would
+/// otherwise show "[email protected]" in its place.
+fn email(s: &str) -> String {
+    format!("<!--email_off-->{}<!--/email_off-->", esc(s))
+}
+
 fn esc(s: &str) -> String {
     let mut o = String::with_capacity(s.len());
     for c in s.chars() {
@@ -495,7 +502,10 @@ pub async fn activate_page(
         .as_deref()
         .map(secret::normalize_code)
         .unwrap_or_default();
-    let mut body = format!("<p class=muted>Signed in as {}.</p>", esc(&s.account.email));
+    let mut body = format!(
+        "<p class=muted>Signed in as {}.</p>",
+        email(&s.account.email)
+    );
     let found = if code.is_empty() {
         None
     } else {
@@ -608,7 +618,10 @@ pub async fn devices_page(State(app): State<App>, headers: HeaderMap) -> Page {
         .presence
         .device_list(&s.account.id, &s.account.email, "")
         .await?;
-    let mut body = format!("<p class=muted>Signed in as {}.</p>", esc(&s.account.email));
+    let mut body = format!(
+        "<p class=muted>Signed in as {}.</p>",
+        email(&s.account.email)
+    );
     let access =
         crate::billing::access(&app.store, &app.config.billing, &s.account.id, crate::now())
             .await?;
@@ -751,6 +764,10 @@ mod tests {
         assert_eq!(
             esc("<a href='x'>&\""),
             "&lt;a href=&#39;x&#39;&gt;&amp;&quot;"
+        );
+        assert_eq!(
+            email("a<b@x.com"),
+            "<!--email_off-->a&lt;b@x.com<!--/email_off-->"
         );
         assert_eq!(safe_return(Some("/activate?code=X")), "/activate?code=X");
         for bad in [

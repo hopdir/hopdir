@@ -190,12 +190,18 @@ async fn oidc_and_github_sign_in() {
 
     let page = signin("mock").await;
     assert!(
-        page.0.is_success() && page.1.contains("Signed in as oidc@example.com"),
+        page.0.is_success()
+            && page
+                .1
+                .contains("Signed in as <!--email_off-->oidc@example.com<!--/email_off-->"),
         "{page:?}"
     );
     let page = signin("github").await;
     assert!(
-        page.0.is_success() && page.1.contains("Signed in as gh@example.com"),
+        page.0.is_success()
+            && page
+                .1
+                .contains("Signed in as <!--email_off-->gh@example.com<!--/email_off-->"),
         "{page:?}"
     );
     // The same identity again finds the same account.
