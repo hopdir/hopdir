@@ -1,0 +1,41 @@
+# Self-hosted Hopdir coordinator and relay behind Caddy (automatic HTTPS).
+# See docs/self-hosting.md. In this folder:
+#   edit hopdir-server.toml (sign-in methods), then
+#   HOPDIR_DOMAIN=hopdir.example.com docker compose up -d --build
+
+services:
+  hopdir-server:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: hopdir-server:local
+    restart: unless-stopped
+    environment:
+      HOPDIR_PUBLIC_URL: "${HOPDIR_PUBLIC_URL:-https://${HOPDIR_DOMAIN:?set HOPDIR_DOMAIN}}"
+    volumes:
+      - ./hopdir-server.toml:/etc/hopdir/hopdir-server.toml:ro
+      - hopdir-data:/data
+    expose:
+      - "8080"
+      - "3340"
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    environment:
+      HOPDIR_DOMAIN: "${HOPDIR_DOMAIN}"
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      - hopdir-server
+
+volumes:
+  hopdir-data:
+  caddy-data:
+  caddy-config:

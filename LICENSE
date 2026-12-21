@@ -1,0 +1,17 @@
+Hopdir is licensed in two parts.
+
+  crates/coordinator (hopdir-server)
+      GNU Affero General Public License, version 3 only. See LICENSE-AGPL.
+      If you run a modified hopdir-server for other people over a network,
+      you must offer them its source code.
+
+  Everything else in this repository
+      Apache License, version 2.0. See LICENSE-APACHE.
+
+Each crate's Cargo.toml states its license. Third-party code in third_party/
+keeps its own license, stated in its folder.
+
+"Hopdir" and the Hopdir logo are trademarks and are not licensed by either
+license above.
+
+Copyright (c) 2026 the Hopdir authors.

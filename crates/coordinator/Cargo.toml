@@ -1,0 +1,50 @@
+[package]
+name = "hopdir-coordinator"
+description = "Hopdir coordinator and relay host (hopdir-server binary)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license = "AGPL-3.0-only"
+publish.workspace = true
+
+[[bin]]
+name = "hopdir-server"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+hopdir-proto.workspace = true
+hopdir-core.workspace = true
+argon2.workspace = true
+base64.workspace = true
+axum.workspace = true
+clap.workspace = true
+hex.workspace = true
+iroh-base.workspace = true
+iroh-relay = { workspace = true, features = ["server"] }
+jsonwebtoken.workspace = true
+lettre.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net", "signal"] }
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+futures-util.workspace = true
+url.workspace = true
+webpki-roots.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+http.workspace = true
+tokio-websockets.workspace = true
+rcgen.workspace = true

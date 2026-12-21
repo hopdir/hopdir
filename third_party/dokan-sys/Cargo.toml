@@ -1,0 +1,23 @@
+# Vendored dokan-sys 0.3.1+dokan206 (patched build script). See HOPDIR-VENDORED.md.
+[package]
+name = "dokan-sys"
+version = "0.3.1+dokan206"
+authors = ["DDoSolitary <DDoSolitary@gmail.com>"]
+description = "Raw FFI bindings for Dokan (user mode file system library for Windows)"
+homepage = "https://dokan-dev.github.io"
+repository = "https://github.com/dokan-dev/dokan-rust"
+license = "MIT"
+edition = "2021"
+links = "dokan"
+build = "build.rs"
+publish = false
+
+[lib]
+doctest = false
+
+[dependencies]
+libc = "0.2.82"
+winapi = { version = "0.3.9", features = ["std", "basetsd", "fileapi", "minwinbase", "minwindef", "ntdef", "winnt"] }
+
+[build-dependencies]
+cc = "1.0.66"

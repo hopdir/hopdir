@@ -1,0 +1,94 @@
+//! The embedded iroh relay (README §5.6): the encrypted fallback path when
+//! two devices cannot reach each other directly. It carries only end-to-end
+//! encrypted QUIC packets. By default only devices registered on this server
+//! may use it.
+
+use std::{net::SocketAddr, sync::Arc};
+
+use iroh_relay::server::{
+    self as rs, Access, AccessControl, CertConfig, ClientRequest, ConnectionId,
+};
+
+use crate::{
+    config::{RelayConfig, TlsFiles},
+    store::Store,
+};
+
+/// A running relay.
+#[derive(Debug)]
+pub struct Relay {
+    server: rs::Server,
+}
+
+#[derive(Debug)]
+struct RegisteredOnly(Store);
+
+impl AccessControl for RegisteredOnly {
+    async fn on_connect(&self, request: &ClientRequest) -> Access {
+        let key = request.endpoint_id().to_string();
+        match self.0.device_by_key(&key).await {
+            Ok(Some(_)) => Access::Allow,
+            Ok(None) => Access::Deny {
+                reason: Some("not a device of this server".into()),
+            },
+            Err(e) => {
+                tracing::warn!(error = %e, "relay access check failed");
+                Access::Deny { reason: None }
+            }
+        }
+    }
+
+    fn on_disconnect(&self, _: iroh_base::EndpointId, _: ConnectionId) {}
+}
+
+fn load_tls(files: &TlsFiles) -> Result<rustls::ServerConfig, String> {
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject as _};
+    let certs = CertificateDer::pem_file_iter(&files.cert)
+        .and_then(Iterator::collect::<Result<Vec<_>, _>>)
+        .map_err(|e| format!("{}: {e}", files.cert.display()))?;
+    let key = PrivateKeyDer::from_pem_file(&files.key)
+        .map_err(|e| format!("{}: {e}", files.key.display()))?;
+    rustls::ServerConfig::builder_with_provider(crate::tls_provider())
+        .with_safe_default_protocol_versions()
+        .and_then(|b| b.with_no_client_auth().with_single_cert(certs, key))
+        .map_err(|e| e.to_string())
+}
+
+impl Relay {
+    /// Starts the relay described by `c`.
+    pub async fn start(c: &RelayConfig, store: Store) -> Result<Self, String> {
+        let mut relay = rs::RelayConfig::new(c.http_bind);
+        if c.registered_devices_only {
+            relay.access = Arc::new(RegisteredOnly(store));
+        }
+        let mut cfg = rs::ServerConfig::default();
+        if let Some(t) = &c.tls {
+            let tls = load_tls(&t.files)?;
+            relay.tls = Some(rs::TlsConfig::new(
+                t.https_bind,
+                CertConfig::Manual {
+                    server_config: tls.clone(),
+                },
+            ));
+            if let Some(q) = t.quic_bind {
+                let mut quic = rs::QuicConfig::new(q);
+                quic.server_config = Some(tls);
+                cfg.quic = Some(quic);
+            }
+        }
+        cfg.relay = Some(relay);
+        let server = rs::Server::spawn(cfg).await.map_err(|e| e.to_string())?;
+        tracing::info!(http = ?server.http_addr(), https = ?server.https_addr(), quic = ?server.quic_addr(), "relay started");
+        Ok(Self { server })
+    }
+
+    /// The plain-HTTP address (relay traffic when no TLS is configured).
+    pub fn http_addr(&self) -> Option<SocketAddr> {
+        self.server.http_addr()
+    }
+
+    /// Stops the relay.
+    pub async fn shutdown(self) {
+        let _ = self.server.shutdown().await;
+    }
+}

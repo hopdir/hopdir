@@ -1,0 +1,26 @@
+--- /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/patchbay-0.8.0/src/wiring.rs	2006-07-24 01:21:28.000000000 +0000
++++ src/wiring.rs	2026-12-07 07:32:50.029584199 +0000
+@@ -51,7 +51,9 @@
+ 
+     netns.run_closure_in(&root_ns, || {
+         set_sysctl_root("net/ipv4/ip_forward", "1")?;
+-        set_sysctl_root("net/ipv6/conf/all/forwarding", "1")?;
++        if std::path::Path::new("/proc/sys/net/ipv6").exists() {
++            set_sysctl_root("net/ipv6/conf/all/forwarding", "1")?;
++        }
+         Ok(())
+     })?;
+ 
+@@ -63,8 +65,10 @@
+         h.set_link_up(&cfg.ix_br).await?;
+         h.add_addr4(&cfg.ix_br, cfg.ix_gw, cfg.ix_cidr.prefix_len())
+             .await?;
+-        h.add_addr6(&cfg.ix_br, cfg.ix_gw_v6, cfg.ix_cidr_v6.prefix_len())
+-            .await?;
++        if std::path::Path::new("/proc/sys/net/ipv6").exists() {
++            h.add_addr6(&cfg.ix_br, cfg.ix_gw_v6, cfg.ix_cidr_v6.prefix_len())
++                .await?;
++        }
+         Ok(())
+     })
+     .await?;

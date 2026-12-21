@@ -1,0 +1,10 @@
+target/
+dist/
+.git/
+fuzz/
+# The desktop app's manifest stays: it is a workspace member.
+apps/mobile/
+apps/desktop/ui/
+**/*.rs.bk
+.env
+.env.*

@@ -1,0 +1,9 @@
+# Load the Dokany library lazily, so Hopdir and its tests start on Windows
+# machines without Dokany; the mount checks for dokan2.dll first (ADR 0030).
+# These flags are ignored when RUSTFLAGS is set (the cross-target lint pass
+# sets it, and does not link).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "link-arg=/DELAYLOAD:dokan2.dll", "-C", "link-arg=delayimp.lib"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "link-arg=/DELAYLOAD:dokan2.dll", "-C", "link-arg=delayimp.lib"]

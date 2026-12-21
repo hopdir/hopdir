@@ -1,0 +1,498 @@
+//! Storage: one interface over SQLite (default for self-hosting) and
+//! PostgreSQL (hosted), README §5.7. The schema is portable SQL
+//! (`migrations/`), so both backends run the same statements; only the pool
+//! differs. Times are Unix seconds.
+
+use std::str::FromStr;
+
+use sqlx::{
+    FromRow, PgPool, SqlitePool,
+    postgres::PgPoolOptions,
+    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions},
+};
+
+use crate::secret;
+
+/// Storage failure.
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    /// The database refused or failed.
+    #[error("database: {0}")]
+    Db(#[from] sqlx::Error),
+    /// Migrations failed.
+    #[error("database migration: {0}")]
+    Migrate(#[from] sqlx::migrate::MigrateError),
+    /// The URL names no supported database.
+    #[error("unsupported database URL {0:?} (use sqlite://… or postgres://…)")]
+    Url(String),
+}
+
+type Result<T> = std::result::Result<T, StoreError>;
+
+#[derive(Clone, Debug)]
+enum Pool {
+    Sqlite(SqlitePool),
+    Pg(PgPool),
+}
+
+/// Runs the same statement on whichever pool is in use.
+macro_rules! on_pool {
+    ($store:expr, $pool:ident => $body:expr) => {
+        match &$store.pool {
+            Pool::Sqlite($pool) => $body,
+            Pool::Pg($pool) => $body,
+        }
+    };
+}
+
+/// The database.
+#[derive(Clone, Debug)]
+pub struct Store {
+    pool: Pool,
+}
+
+/// An account.
+#[derive(Clone, Debug, PartialEq, Eq, FromRow)]
+pub struct Account {
+    /// Id.
+    pub id: String,
+    /// E-mail address (lowercase).
+    pub email: String,
+}
+
+/// A registered device.
+#[derive(Clone, Debug, PartialEq, Eq, FromRow)]
+pub struct Device {
+    /// Id.
+    pub id: String,
+    /// Owning account.
+    pub account_id: String,
+    /// Name, unique among the account's live devices.
+    pub name: String,
+    /// Operating system.
+    pub os: String,
+    /// Public key, hex.
+    pub public_key: String,
+    /// Last contact.
+    pub last_seen_at: Option<i64>,
+    /// When it was revoked.
+    pub revoked_at: Option<i64>,
+    /// `device`, or `gateway` for a phone's gateway (ADR 0035).
+    pub kind: String,
+}
+
+impl Device {
+    /// Whether this is a phone's gateway on this server.
+    pub fn is_gateway(&self) -> bool {
+        self.kind == "gateway"
+    }
+}
+
+/// A pending device sign-in.
+#[derive(Clone, Debug, PartialEq, Eq, FromRow)]
+pub struct LoginRequest {
+    /// The code shown to the user.
+    pub code: String,
+    /// Device key, hex.
+    pub device_public_key: String,
+    /// Suggested name.
+    pub name: String,
+    /// Operating system.
+    pub os: String,
+    /// Text the device must sign.
+    pub challenge: String,
+    /// `pending`, `approved`, `denied` or `done`.
+    pub status: String,
+    /// The approving account.
+    pub account_id: Option<String>,
+    /// Expiry.
+    pub expires_at: i64,
+}
+
+macro_rules! device_columns {
+    () => {
+        "id, account_id, name, os, public_key, last_seen_at, revoked_at, kind"
+    };
+}
+
+macro_rules! login_columns {
+    () => {
+        "code, device_public_key, name, os, challenge, status, account_id, expires_at"
+    };
+}
+
+impl Store {
+    /// Opens `sqlite://path` (created if missing; `sqlite::memory:` for
+    /// tests) or `postgres://…`, and applies migrations.
+    pub async fn open(url: &str) -> Result<Self> {
+        let pool = if url.starts_with("sqlite:") {
+            let opts = SqliteConnectOptions::from_str(url)?
+                .create_if_missing(true)
+                .foreign_keys(true)
+                .journal_mode(SqliteJournalMode::Wal);
+            // An in-memory database exists once per connection.
+            let max = if url.contains(":memory:") { 1 } else { 8 };
+            Pool::Sqlite(
+                SqlitePoolOptions::new()
+                    .max_connections(max)
+                    .connect_with(opts)
+                    .await?,
+            )
+        } else if url.starts_with("postgres:") || url.starts_with("postgresql:") {
+            Pool::Pg(
+                PgPoolOptions::new()
+                    .max_connections(16)
+                    .connect(url)
+                    .await?,
+            )
+        } else {
+            return Err(StoreError::Url(url.to_owned()));
+        };
+        let me = Self { pool };
+        let migrator = sqlx::migrate!("./migrations");
+        on_pool!(me, p => migrator.run(p).await?);
+        Ok(me)
+    }
+
+    /// `sqlite` or `postgres`.
+    pub fn backend(&self) -> &'static str {
+        match self.pool {
+            Pool::Sqlite(_) => "sqlite",
+            Pool::Pg(_) => "postgres",
+        }
+    }
+
+    // ---- accounts -------------------------------------------------------
+
+    /// The account with this e-mail address.
+    pub async fn account_by_email(&self, email: &str) -> Result<Option<Account>> {
+        let email = email.trim().to_lowercase();
+        Ok(on_pool!(self, p => sqlx::query_as::<_, Account>(
+            "SELECT id, email FROM accounts WHERE email = $1")
+            .bind(&email).fetch_optional(p).await?))
+    }
+
+    /// The account with this id.
+    pub async fn account(&self, id: &str) -> Result<Option<Account>> {
+        Ok(on_pool!(self, p => sqlx::query_as::<_, Account>(
+            "SELECT id, email FROM accounts WHERE id = $1")
+            .bind(id).fetch_optional(p).await?))
+    }
+
+    /// The account for this e-mail, created if new.
+    pub async fn account_for_email(&self, email: &str, now: i64) -> Result<Account> {
+        let email = email.trim().to_lowercase();
+        if let Some(a) = self.account_by_email(&email).await? {
+            return Ok(a);
+        }
+        let id = secret::id();
+        let inserted = on_pool!(self, p => sqlx::query(
+            "INSERT INTO accounts (id, email, created_at) VALUES ($1, $2, $3) ON CONFLICT (email) DO NOTHING")
+            .bind(&id).bind(&email).bind(now).execute(p).await?.rows_affected());
+        if inserted == 0 {
+            // Created concurrently.
+            if let Some(a) = self.account_by_email(&email).await? {
+                return Ok(a);
+            }
+        }
+        Ok(Account { id, email })
+    }
+
+    /// The account linked to an external identity, or the account of the
+    /// verified e-mail address (linking the identity to it), or a new one.
+    pub async fn account_for_identity(
+        &self,
+        provider: &str,
+        provider_user_id: &str,
+        verified_email: &str,
+        now: i64,
+    ) -> Result<Account> {
+        let linked = on_pool!(self, p => sqlx::query_as::<_, Account>(
+            "SELECT a.id, a.email FROM accounts a JOIN identities i ON i.account_id = a.id \
+             WHERE i.provider = $1 AND i.provider_user_id = $2")
+            .bind(provider).bind(provider_user_id).fetch_optional(p).await?);
+        if let Some(a) = linked {
+            return Ok(a);
+        }
+        let account = self.account_for_email(verified_email, now).await?;
+        on_pool!(self, p => sqlx::query(
+            "INSERT INTO identities (account_id, provider, provider_user_id) VALUES ($1, $2, $3) \
+             ON CONFLICT (provider, provider_user_id) DO NOTHING")
+            .bind(&account.id).bind(provider).bind(provider_user_id).execute(p).await?.rows_affected());
+        Ok(account)
+    }
+
+    /// Sets the local password (an Argon2 PHC string) of an account.
+    pub async fn set_password(&self, account_id: &str, hash: &str) -> Result<()> {
+        on_pool!(self, p => sqlx::query(
+            "INSERT INTO passwords (account_id, hash) VALUES ($1, $2) \
+             ON CONFLICT (account_id) DO UPDATE SET hash = excluded.hash")
+            .bind(account_id).bind(hash).execute(p).await?.rows_affected());
+        Ok(())
+    }
+
+    /// The local password hash of the account with this e-mail.
+    pub async fn password_for(&self, email: &str) -> Result<Option<(Account, String)>> {
+        let email = email.trim().to_lowercase();
+        let row: Option<(String, String, String)> = on_pool!(self, p => sqlx::query_as(
+            "SELECT a.id, a.email, w.hash FROM accounts a JOIN passwords w ON w.account_id = a.id \
+             WHERE a.email = $1")
+            .bind(&email).fetch_optional(p).await?);
+        Ok(row.map(|(id, email, hash)| (Account { id, email }, hash)))
+    }
+
+    // ---- sign-in requests ------------------------------------------------
+
+    /// Records a new sign-in request. Fails on a code collision (retry).
+    #[allow(clippy::too_many_arguments)] // One row's columns.
+    pub async fn create_login(
+        &self,
+        code: &str,
+        poll_hash: &str,
+        public_key: &str,
+        name: &str,
+        os: &str,
+        challenge: &str,
+        expires_at: i64,
+    ) -> Result<()> {
+        on_pool!(self, p => sqlx::query(
+            "INSERT INTO login_requests (code, poll_hash, device_public_key, name, os, challenge, status, expires_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7)")
+            .bind(code).bind(poll_hash).bind(public_key).bind(name).bind(os)
+            .bind(challenge).bind(expires_at).execute(p).await?.rows_affected());
+        Ok(())
+    }
+
+    /// The request with this user code, if not expired.
+    pub async fn login_by_code(&self, code: &str, now: i64) -> Result<Option<LoginRequest>> {
+        let q = concat!(
+            "SELECT ",
+            login_columns!(),
+            " FROM login_requests WHERE code = $1 AND expires_at > $2"
+        );
+        Ok(on_pool!(self, p => sqlx::query_as::<_, LoginRequest>(q)
+            .bind(code).bind(now).fetch_optional(p).await?))
+    }
+
+    /// The request with this poll secret (hashed), expired or not.
+    pub async fn login_by_poll(&self, poll_hash: &str) -> Result<Option<LoginRequest>> {
+        let q = concat!(
+            "SELECT ",
+            login_columns!(),
+            " FROM login_requests WHERE poll_hash = $1"
+        );
+        Ok(on_pool!(self, p => sqlx::query_as::<_, LoginRequest>(q)
+            .bind(poll_hash).fetch_optional(p).await?))
+    }
+
+    /// Approves or denies a pending request. Returns false if it was not
+    /// pending (or expired).
+    pub async fn decide_login(
+        &self,
+        code: &str,
+        account_id: &str,
+        approve: bool,
+        now: i64,
+    ) -> Result<bool> {
+        let status = if approve { "approved" } else { "denied" };
+        let n = on_pool!(self, p => sqlx::query(
+            "UPDATE login_requests SET status = $1, account_id = $2 \
+             WHERE code = $3 AND status = 'pending' AND expires_at > $4")
+            .bind(status).bind(account_id).bind(code).bind(now).execute(p).await?.rows_affected());
+        Ok(n == 1)
+    }
+
+    /// Marks an approved request used. Returns false if another poll won.
+    pub async fn finish_login(&self, code: &str) -> Result<bool> {
+        let n = on_pool!(self, p => sqlx::query(
+            "UPDATE login_requests SET status = 'done' WHERE code = $1 AND status = 'approved'")
+            .bind(code).execute(p).await?.rows_affected());
+        Ok(n == 1)
+    }
+
+    // ---- devices ----------------------------------------------------------
+
+    /// Registers a device key in an account. Signing in again with a key the
+    /// account already has keeps that device (and its name); a key that
+    /// belongs to another account is revoked there first (a key has one
+    /// owner). The name gets `-2`, `-3`… if taken.
+    pub async fn register_device(
+        &self,
+        account_id: &str,
+        name: &str,
+        os: &str,
+        public_key: &str,
+        kind: &str,
+        now: i64,
+    ) -> Result<Device> {
+        if let Some(d) = self.device_by_key(public_key).await? {
+            if d.account_id == account_id {
+                on_pool!(self, p => sqlx::query("UPDATE devices SET os = $1 WHERE id = $2")
+                    .bind(os).bind(&d.id).execute(p).await?.rows_affected());
+                return Ok(Device {
+                    os: os.to_owned(),
+                    ..d
+                });
+            }
+            self.revoke_device(&d.id, now).await?;
+        }
+        let taken: Vec<String> = self
+            .devices(account_id)
+            .await?
+            .into_iter()
+            .map(|d| d.name)
+            .collect();
+        let mut candidate = name.to_owned();
+        let mut n = 2;
+        while taken.contains(&candidate) {
+            candidate = format!("{name}-{n}");
+            n += 1;
+        }
+        let id = secret::id();
+        on_pool!(self, p => sqlx::query(
+            "INSERT INTO devices (id, account_id, name, os, public_key, created_at, last_seen_at, kind) \
+             VALUES ($1, $2, $3, $4, $5, $6, $6, $7)")
+            .bind(&id).bind(account_id).bind(&candidate).bind(os).bind(public_key).bind(now).bind(kind)
+            .execute(p).await?.rows_affected());
+        Ok(Device {
+            id,
+            account_id: account_id.to_owned(),
+            name: candidate,
+            os: os.to_owned(),
+            public_key: public_key.to_owned(),
+            last_seen_at: Some(now),
+            revoked_at: None,
+            kind: kind.to_owned(),
+        })
+    }
+
+    /// The account's live (not revoked) devices, by name.
+    pub async fn devices(&self, account_id: &str) -> Result<Vec<Device>> {
+        let q = concat!(
+            "SELECT ",
+            device_columns!(),
+            " FROM devices WHERE account_id = $1 AND revoked_at IS NULL ORDER BY name"
+        );
+        Ok(on_pool!(self, p => sqlx::query_as::<_, Device>(q)
+            .bind(account_id).fetch_all(p).await?))
+    }
+
+    /// A device by id, revoked or not.
+    pub async fn device(&self, id: &str) -> Result<Option<Device>> {
+        let q = concat!("SELECT ", device_columns!(), " FROM devices WHERE id = $1");
+        Ok(on_pool!(self, p => sqlx::query_as::<_, Device>(q)
+            .bind(id).fetch_optional(p).await?))
+    }
+
+    /// The live device with this key.
+    pub async fn device_by_key(&self, public_key: &str) -> Result<Option<Device>> {
+        let q = concat!(
+            "SELECT ",
+            device_columns!(),
+            " FROM devices WHERE public_key = $1 AND revoked_at IS NULL"
+        );
+        Ok(on_pool!(self, p => sqlx::query_as::<_, Device>(q)
+            .bind(public_key).fetch_optional(p).await?))
+    }
+
+    /// Revokes a device and deletes its tokens. Returns false if it was
+    /// already revoked.
+    pub async fn revoke_device(&self, id: &str, now: i64) -> Result<bool> {
+        let n = on_pool!(self, p => sqlx::query(
+            "UPDATE devices SET revoked_at = $1 WHERE id = $2 AND revoked_at IS NULL")
+            .bind(now).bind(id).execute(p).await?.rows_affected());
+        on_pool!(self, p => sqlx::query("DELETE FROM device_tokens WHERE device_id = $1")
+            .bind(id).execute(p).await?.rows_affected());
+        Ok(n == 1)
+    }
+
+    /// Records contact with a device.
+    pub async fn touch_device(&self, id: &str, now: i64) -> Result<()> {
+        on_pool!(self, p => sqlx::query("UPDATE devices SET last_seen_at = $1 WHERE id = $2")
+            .bind(now).bind(id).execute(p).await?.rows_affected());
+        Ok(())
+    }
+
+    // ---- device tokens ----------------------------------------------------
+
+    /// Stores a device token (hashed).
+    pub async fn add_device_token(&self, device_id: &str, token_hash: &str) -> Result<()> {
+        on_pool!(self, p => sqlx::query(
+            "INSERT INTO device_tokens (token_hash, device_id) VALUES ($1, $2)")
+            .bind(token_hash).bind(device_id).execute(p).await?.rows_affected());
+        Ok(())
+    }
+
+    /// The live device a token belongs to.
+    pub async fn device_for_token(&self, token_hash: &str, now: i64) -> Result<Option<Device>> {
+        let q = "SELECT d.id, d.account_id, d.name, d.os, d.public_key, d.last_seen_at, d.revoked_at, d.kind \
+                 FROM device_tokens t JOIN devices d ON d.id = t.device_id \
+                 WHERE t.token_hash = $1 AND d.revoked_at IS NULL \
+                 AND (t.expires_at IS NULL OR t.expires_at > $2)";
+        Ok(on_pool!(self, p => sqlx::query_as::<_, Device>(q)
+            .bind(token_hash).bind(now).fetch_optional(p).await?))
+    }
+
+    // ---- web sessions and magic links ------------------------------------
+
+    /// Stores a browser session (hashed).
+    pub async fn add_session(
+        &self,
+        token_hash: &str,
+        account_id: &str,
+        expires_at: i64,
+    ) -> Result<()> {
+        on_pool!(self, p => sqlx::query(
+            "INSERT INTO web_sessions (token_hash, account_id, expires_at) VALUES ($1, $2, $3)")
+            .bind(token_hash).bind(account_id).bind(expires_at).execute(p).await?.rows_affected());
+        Ok(())
+    }
+
+    /// The account of a live browser session.
+    pub async fn session_account(&self, token_hash: &str, now: i64) -> Result<Option<Account>> {
+        Ok(on_pool!(self, p => sqlx::query_as::<_, Account>(
+            "SELECT a.id, a.email FROM web_sessions s JOIN accounts a ON a.id = s.account_id \
+             WHERE s.token_hash = $1 AND s.expires_at > $2")
+            .bind(token_hash).bind(now).fetch_optional(p).await?))
+    }
+
+    /// Ends a browser session.
+    pub async fn delete_session(&self, token_hash: &str) -> Result<()> {
+        on_pool!(self, p => sqlx::query("DELETE FROM web_sessions WHERE token_hash = $1")
+            .bind(token_hash).execute(p).await?.rows_affected());
+        Ok(())
+    }
+
+    /// Stores a sign-in link (hashed).
+    pub async fn add_magic_link(
+        &self,
+        token_hash: &str,
+        email: &str,
+        expires_at: i64,
+    ) -> Result<()> {
+        on_pool!(self, p => sqlx::query(
+            "INSERT INTO magic_links (token_hash, email, expires_at) VALUES ($1, $2, $3)")
+            .bind(token_hash).bind(email.trim().to_lowercase()).bind(expires_at).execute(p).await?.rows_affected());
+        Ok(())
+    }
+
+    /// Uses up a sign-in link: its e-mail address if it was valid.
+    pub async fn take_magic_link(&self, token_hash: &str, now: i64) -> Result<Option<String>> {
+        let row: Option<(String, i64)> = on_pool!(self, p => sqlx::query_as(
+            "DELETE FROM magic_links WHERE token_hash = $1 RETURNING email, expires_at")
+            .bind(token_hash).fetch_optional(p).await?);
+        Ok(row.filter(|(_, exp)| *exp > now).map(|(email, _)| email))
+    }
+
+    /// Deletes expired sign-in requests, sessions and links.
+    pub async fn purge_expired(&self, now: i64) -> Result<()> {
+        for q in [
+            "DELETE FROM login_requests WHERE expires_at <= $1",
+            "DELETE FROM web_sessions WHERE expires_at <= $1",
+            "DELETE FROM magic_links WHERE expires_at <= $1",
+        ] {
+            on_pool!(self, p => sqlx::query(q).bind(now).execute(p).await?.rows_affected());
+        }
+        Ok(())
+    }
+}

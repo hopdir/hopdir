@@ -1,0 +1,8 @@
+# One hostname for the API, the web pages and the relay. Caddy gets the
+# certificate from Let's Encrypt by itself (ports 80 and 443 must be open).
+{$HOPDIR_DOMAIN} {
+	# The relay's own paths (iroh-relay).
+	@relay path /relay /relay/* /ping /generate_204
+	reverse_proxy @relay hopdir-server:3340
+	reverse_proxy hopdir-server:8080
+}

@@ -1,0 +1,58 @@
+# hopdir-server configuration (README §5.7, docs/self-hosting.md).
+# Secrets can be written inline or as "env:NAME" to read them from the
+# environment. HOPDIR_PUBLIC_URL, HOPDIR_DATABASE, HOPDIR_LISTEN and
+# HOPDIR_GATEWAY_DIR override the settings of the same name.
+
+# Where people and devices reach this server. Devices sign in with
+# `hopdir login --server <public_url>`.
+public_url = "https://hopdir.example.com"
+
+# API and web pages, plain HTTP: TLS is done by the proxy in front (Caddy in
+# docker-compose.yml).
+listen = "0.0.0.0:8080"
+
+# SQLite (default) or PostgreSQL ("postgres://user:pass@host/db").
+database = "sqlite:///data/hopdir.db"
+
+[relay]
+# The embedded relay: the encrypted fallback path when two devices cannot
+# reach each other directly. Behind Caddy it shares the public hostname
+# (Caddy sends /relay, /ping and /generate_204 to it), so its URL defaults to
+# public_url. Set url only for a relay on another hostname.
+enabled = true
+# url = "https://relay.example.com"
+http_bind = "0.0.0.0:3340"
+# Only devices signed in to this server may use it.
+registered_devices_only = true
+
+[gateway]
+# The phone gateway (ADR 0035): the Hopdir phone app reaches your computers
+# through this server. Files the phone opens pass through the server, which
+# forwards them without storing them. Each phone's key and token live in
+# `dir`. Set enabled = false to offer only the home-network route.
+enabled = true
+dir = "/data/gateway"
+# idle_s = 600
+
+[sign_in]
+# Built-in accounts: `hopdir-server user add you@example.com`.
+local = true
+
+# E-mail sign-in links, if you have SMTP.
+# [sign_in.email]
+# smtp_url = "env:HOPDIR_SMTP_URL"   # smtps://user:pass@smtp.example.com
+# from = "Hopdir <hopdir@example.com>"
+
+# Any OpenID Connect provider: Authelia, Authentik, Keycloak, Google, …
+# Redirect URI to register: <public_url>/auth/<id>/callback
+# [[sign_in.oidc]]
+# id = "authentik"
+# label = "Authentik"
+# issuer = "https://auth.example.com/application/o/hopdir/"
+# client_id = "hopdir"
+# client_secret = "env:HOPDIR_OIDC_SECRET"
+
+# GitHub. Callback URL to register: <public_url>/auth/github/callback
+# [sign_in.github]
+# client_id = "…"
+# client_secret = "env:HOPDIR_GITHUB_SECRET"

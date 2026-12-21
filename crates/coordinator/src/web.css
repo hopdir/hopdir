@@ -1,0 +1,58 @@
+/* The server's web pages, in the look of hopdir.com (hopdir/website,
+   assets/styles.css). Put into each page by web.rs: no other requests. */
+:root {
+  color-scheme: dark;
+  --bg: #0b0d12; --bg-2: #11141b; --card: #141821; --line: #222836;
+  --text: #e8eaf0; --muted: #9aa3b5; --violet: #7c5cff; --cyan: #22d3ee;
+  --mono: ui-monospace, SFMono-Regular, "JetBrains Mono", Menlo, Consolas, monospace;
+  --sans: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; min-height: 100vh; padding: 28px 20px 48px; color: var(--text);
+  background: radial-gradient(700px 420px at 50% -80px, rgba(124, 92, 255, .2), transparent) no-repeat var(--bg);
+  font: 16px/1.6 var(--sans); -webkit-font-smoothing: antialiased; -webkit-text-size-adjust: 100%;
+}
+.brand {
+  display: flex; align-items: center; justify-content: center; gap: 10px;
+  margin: 4vh auto 24px; font: 600 18px var(--mono); color: var(--text); text-decoration: none;
+}
+.brand svg { width: 28px; height: 28px; }
+main { max-width: 460px; margin: 0 auto; padding: 28px; border: 1px solid var(--line); border-radius: 14px; background: var(--card); }
+h1 { margin: 0 0 14px; font-size: 24px; line-height: 1.2; letter-spacing: -.02em; }
+p { margin: 0 0 14px; }
+a { color: var(--cyan); text-underline-offset: 3px; }
+code { font: 14px var(--mono); }
+.muted { color: var(--muted); font-size: 14px; }
+.error { padding: 10px 14px; border: 1px solid rgba(248, 113, 113, .35); border-radius: 10px; background: rgba(248, 113, 113, .08); color: #fca5a5; }
+.foot { margin: 22px 0 0; padding-top: 16px; border-top: 1px solid var(--line); font-size: 14px; }
+form { margin: 0 0 14px; }
+label { display: block; margin-bottom: 14px; font-size: 14px; color: var(--muted); }
+input {
+  display: block; width: 100%; margin-top: 6px; padding: 12px 14px; font: 16px var(--sans);
+  color: var(--text); background: var(--bg-2); border: 1px solid var(--line); border-radius: 10px;
+}
+input:focus-visible, button:focus-visible, a:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
+input.code { font: 600 24px var(--mono); letter-spacing: .12em; text-align: center; text-transform: uppercase; }
+input.code::placeholder { color: #4a5266; }
+button, .btn {
+  display: block; width: 100%; padding: 12px 20px; font: 600 15px/1.5 var(--sans); text-align: center; text-decoration: none;
+  color: var(--text); background: transparent; border: 1px solid var(--line); border-radius: 10px; cursor: pointer;
+}
+button:hover, .btn:hover { border-color: #3a4256; background: rgba(255, 255, 255, .03); }
+.btn { margin-bottom: 10px; }
+button.primary {
+  color: #0b0d12; border-color: transparent; background: linear-gradient(135deg, var(--violet), var(--cyan)) border-box;
+  box-shadow: 0 8px 30px -8px rgba(124, 92, 255, .6);
+}
+button.primary:hover { box-shadow: 0 12px 36px -8px rgba(34, 211, 238, .55); }
+.choice { display: flex; gap: 10px; margin-top: 20px; }
+.device { margin: 0 0 14px; padding: 14px 16px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg-2); overflow-wrap: anywhere; }
+.device b { font-size: 18px; }
+.device .id { display: block; font: 12px var(--mono); color: var(--muted); }
+table { width: 100%; margin-bottom: 14px; border-collapse: collapse; }
+td { padding: 12px 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+td .muted { display: block; }
+td.end { width: 1%; padding-left: 12px; }
+td form { margin: 0; }
+td button { padding: 6px 12px; font-size: 14px; color: #fca5a5; }

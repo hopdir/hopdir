@@ -1,0 +1,165 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+# Vendored third-party crates are not ours to lint (see third_party/patchbay/HOPDIR-VENDORED.md).
+exclude = ["third_party"]
+
+[workspace.package]
+version = "0.1.12"
+edition = "2024"
+rust-version = "1.97"
+repository = "https://github.com/hopdir/hopdir"
+# Every crate but hopdir-coordinator (AGPL-3.0-only, see LICENSE).
+license = "Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+blake3 = "1.8"
+fastcdc = "5"
+keyring = "4.2"
+rmcp = { version = "3.12", default-features = false, features = ["server", "transport-io"] }
+redb = "5"
+ring = "0.17"
+zstd = { version = "0.14", default-features = false }
+hopdir-proto = { path = "crates/proto" }
+hopdir-net = { path = "crates/net" }
+hopdir-serve = { path = "crates/server" }
+hopdir-cache = { path = "crates/cache" }
+hopdir-vfs = { path = "crates/vfs" }
+hopdir-ipc = { path = "crates/ipc" }
+hopdir-core = { path = "crates/core" }
+hopdir-mcp = { path = "crates/mcp" }
+hopdir-coordinator = { path = "crates/coordinator" }
+
+# External crates. Versions live here only; crates use `name.workspace = true`.
+bytes = "1.12"
+postcard = { version = "1", default-features = false, features = ["use-std"] }
+serde = { version = "1.0.228", features = ["derive"] }
+thiserror = "2"
+iroh = "1.6"
+iroh-mdns-address-lookup = "0.6"
+iroh-relay = "1.6"
+# Only for the congestion controller config, which iroh does not re-export.
+noq-proto = { version = "1.6", default-features = false }
+rand = "0.10"
+rustls-pki-types = "1"
+compio = { version = "0.19.2", default-features = false, features = ["runtime", "fs", "dispatcher", "io-uring", "polling"] }
+libc = "0.2"
+# Linux mount (milestone 09, ADR 0028).
+fuser = { version = "0.19", default-features = false }
+# Dokany (Windows mount); dokan-sys is vendored with a new build script (ADR 0030).
+dokan = "0.3.1"
+# The string types the dokan crate uses.
+widestring = "0.4.3"
+# macOS mount: NFSv3 server in the daemon (ADR 0031); the client is test-only.
+nfs3_server = "0.12"
+nfs3_client = { version = "0.10", features = ["tokio"] }
+unicode-normalization = "0.1"
+clap = { version = "4.6", features = ["derive", "env"] }
+serde_json = "1"
+notify = { version = "9.0.0", default-features = false, features = ["macos_fsevent"] }
+toml = { version = "1.2", default-features = false, features = ["parse", "display", "serde"] }
+windows-sys = "0.61"
+windows = "0.62"
+tokio = { version = "1.54", features = ["rt", "rt-multi-thread", "macros", "sync", "time", "io-util", "fs", "process"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tempfile = "3"
+# Moving deleted files to the Trash / Recycle Bin (ADR 0075). Its last release;
+# used only through `hopdir_serve::trash`.
+trash = { version = "5.4.2", default-features = false, features = ["coinit_apartmentthreaded", "freedesktop"] }
+base64 = "0.22"
+gethostname = "1"
+# QR codes for pairing a phone (ADR 0063); no image support needed.
+qrcode = { version = "0.15", default-features = false }
+# Dual-stack listeners (IPv6 sockets also take IPv4; off by default on Windows).
+socket2 = "0.6"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+# Loopback media streaming for the phone app (ADR 0035).
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+http = "1"
+
+# Coordinator (hopdir-server, ADR 0025).
+argon2 = "0.6"
+axum = { version = "0.8", features = ["ws"] }
+hex = "0.4"
+iroh-base = "1.6"
+jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto", "use_pem"] }
+lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "tokio1", "tokio1-rustls", "builder", "ring", "webpki-roots"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "form", "cookies"] }
+sha2 = "0.11"
+time = "0.3"
+netwatch = "0.20"
+# Updates (ADR 0038).
+minisign-verify = "0.3"
+minisign = "0.10"
+semver = "1"
+# Certificates for the phone server (ADR 0037) and tests.
+rcgen = "0.14"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite", "postgres", "migrate", "macros", "tls-rustls-ring-webpki"] }
+tokio-websockets = { version = "0.13", features = ["client", "ring", "rustls-webpki-roots", "fastrand", "sha1_smol"] }
+url = "2"
+webpki-roots = "1"
+
+# Test-only (crates/testnet, ADR 0019).
+anyhow = "1"
+patchbay = "0.8"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+
+[workspace.lints.rust]
+# Set by the check scripts' cross-target pass (ADR 0025).
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(hopdir_cross_check)"] }
+unsafe_code = "deny"
+unused_must_use = "deny"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+print_stdout = "warn"
+print_stderr = "warn"
+unwrap_used = "warn"
+undocumented_unsafe_blocks = "warn"
+
+# Debug and test builds keep line numbers only (backtraces still show
+# file:line), and dependencies keep none. With full debug info each test
+# program was 60-100 MB and MSVC's linker used 2-5 GB per program; 16 of them
+# at once filled 32 GB of RAM on Windows.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+# sqlx's proc macro keeps line numbers: on macOS, Xcode 27.2's linker
+# (ld-27106) links it without debug info into a dylib that dyld refuses
+# ("mis-aligned LINKEDIT string pool"). It only runs at build time, so the
+# memory saving above is kept. (`build-override` would not do: the "*" entry
+# above takes precedence over it.)
+[profile.dev.package.sqlx-macros]
+debug = "line-tables-only"
+
+[profile.dev.package.sqlx-macros-core]
+debug = "line-tables-only"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+# The same linker problem in release builds (proc macros are built without
+# debug info there too), for example when cross-building hopdir-server.
+[profile.release.package.sqlx-macros]
+debug = "line-tables-only"
+
+[profile.release.package.sqlx-macros-core]
+debug = "line-tables-only"
+
+# patchbay with a fix for kernels without IPv6; test-only (ADR 0019).
+[patch.crates-io]
+patchbay = { path = "third_party/patchbay" }
+dokan-sys = { path = "third_party/dokan-sys" }

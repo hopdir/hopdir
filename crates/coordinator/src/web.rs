@@ -1,0 +1,738 @@
+//! The browser side: sign-in, approving a device by its code (`/activate`),
+//! and the account's device list with revoke buttons. Plain HTML forms, no
+//! JavaScript. Sessions are a random cookie (stored hashed);
+//! forms carry a token derived from it against cross-site requests.
+
+use std::{collections::HashMap, fmt::Write as _};
+
+use axum::{
+    Form,
+    extract::{Path, Query, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    response::{Html, IntoResponse, Redirect, Response},
+};
+use serde::Deserialize;
+
+use crate::{
+    App, api, now, secret,
+    store::{Account, StoreError},
+};
+
+const COOKIE: &str = "hopdir_session";
+const SESSION_TTL_S: i64 = 30 * 24 * 3600;
+const LINK_TTL_S: i64 = 15 * 60;
+/// Wrong codes allowed per account per hour.
+const CODE_ATTEMPTS_PER_HOUR: u32 = 20;
+
+/// A page or a redirect, or an error page.
+pub type Page = Result<Response, Response>;
+
+fn esc(s: &str) -> String {
+    let mut o = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => o.push_str("&amp;"),
+            '<' => o.push_str("&lt;"),
+            '>' => o.push_str("&gt;"),
+            '"' => o.push_str("&quot;"),
+            '\'' => o.push_str("&#39;"),
+            _ => o.push(c),
+        }
+    }
+    o
+}
+
+/// The pages' styles, after hopdir.com's.
+const CSS: &str = include_str!("web.css");
+
+/// The logo, as on hopdir.com.
+const LOGO: &str = "<svg viewBox='0 0 32 32' aria-hidden=true>\
+    <defs><linearGradient id=g x1=0 y1=0 x2=1 y2=0><stop offset=0 stop-color='#7c5cff'/>\
+    <stop offset=1 stop-color='#22d3ee'/></linearGradient></defs>\
+    <path d='M2 6a2 2 0 0 1 2-2h3.5l1.8 1.8H13a2 2 0 0 1 2 2V14a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2z' fill='#7c5cff'/>\
+    <path d='M17 6a2 2 0 0 1 2-2h3.5l1.8 1.8H28a2 2 0 0 1 2 2V14a2 2 0 0 1-2 2h-9a2 2 0 0 1-2-2z' fill='#22d3ee'/>\
+    <path d='M8.5 18.5C9.5 27 22.5 27 23.3 20.4' fill=none stroke='url(#g)' stroke-width=2.4 stroke-linecap=round />\
+    <path d='M20.4 20.4L26.4 21L23.8 16.9Z' fill='#22d3ee' stroke='#22d3ee' stroke-width=.8 stroke-linejoin=round /></svg>";
+
+fn page(title: &str, body: &str) -> Response {
+    let html = format!(
+        "<!doctype html><html lang=en><head><meta charset=utf-8>\
+         <meta name=viewport content='width=device-width,initial-scale=1'>\
+         <meta name=theme-color content='#0b0d12'>\
+         <title>{t} · Hopdir</title><style>{CSS}</style></head>\
+         <body><a class=brand href='/'>{LOGO}hopdir</a><main><h1>{t}</h1>{body}</main></body></html>",
+        t = esc(title)
+    );
+    let mut r = Html(html).into_response();
+    r.headers_mut().insert(
+        "content-security-policy",
+        HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https:; frame-ancestors 'none'"),
+    );
+    r.headers_mut()
+        .insert("referrer-policy", HeaderValue::from_static("no-referrer"));
+    r
+}
+
+fn error_page(status: StatusCode, msg: &str) -> Response {
+    let mut r = page(
+        "Something went wrong",
+        &format!(
+            "<p class=error>{}</p><p><a href='/'>Start over</a></p>",
+            esc(msg)
+        ),
+    );
+    *r.status_mut() = status;
+    r
+}
+
+/// A device's system as people write it.
+fn os_name(os: &str) -> &str {
+    match os {
+        "windows" => "Windows",
+        "macos" => "macOS",
+        "linux" => "Linux",
+        "ios" => "iOS",
+        "android" => "Android",
+        "tvos" => "Apple TV",
+        other => other,
+    }
+}
+
+fn internal(e: impl std::fmt::Display) -> Response {
+    tracing::error!(error = %e, "web page failure");
+    error_page(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "The server had a problem. Try again.",
+    )
+}
+
+impl From<StoreError> for Response {
+    fn from(e: StoreError) -> Self {
+        internal(e)
+    }
+}
+
+/// Only local paths, so sign-in cannot be used to send people elsewhere.
+fn safe_return(to: Option<&str>) -> String {
+    match to {
+        Some(p) if p.starts_with('/') && !p.starts_with("//") && !p.contains('\\') => p.to_owned(),
+        _ => "/devices".to_owned(),
+    }
+}
+
+fn cookie_value(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .find_map(|kv| {
+            kv.trim()
+                .strip_prefix(&format!("{COOKIE}="))
+                .map(str::to_owned)
+        })
+}
+
+fn csrf_for(session: &str) -> String {
+    secret::hash(&format!("csrf:{session}"))
+}
+
+/// The signed-in browser user.
+struct Session {
+    account: Account,
+    csrf: String,
+}
+
+async fn session(app: &App, headers: &HeaderMap) -> Result<Option<Session>, StoreError> {
+    let Some(token) = cookie_value(headers) else {
+        return Ok(None);
+    };
+    Ok(app
+        .store
+        .session_account(&secret::hash(&token), now())
+        .await?
+        .map(|account| Session {
+            account,
+            csrf: csrf_for(&token),
+        }))
+}
+
+fn check_csrf(s: &Session, sent: &str) -> Result<(), Response> {
+    if secret::equal(&s.csrf, sent) {
+        Ok(())
+    } else {
+        Err(error_page(
+            StatusCode::FORBIDDEN,
+            "This form expired. Go back, reload and try again.",
+        ))
+    }
+}
+
+async fn require(app: &App, headers: &HeaderMap, here: &str) -> Result<Session, Response> {
+    match session(app, headers).await? {
+        Some(s) => Ok(s),
+        None => {
+            Err(Redirect::to(&format!("/signin?return_to={}", urlencode(here))).into_response())
+        }
+    }
+}
+
+fn urlencode(s: &str) -> String {
+    url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
+}
+
+/// Starts a browser session for an account and goes to `return_to`.
+async fn sign_in(app: &App, account: &Account, return_to: &str) -> Page {
+    let token = secret::token("hds_");
+    app.store
+        .add_session(&secret::hash(&token), &account.id, now() + SESSION_TTL_S)
+        .await?;
+    tracing::info!(account = %account.id, "web sign-in");
+    let secure = if app.config.https() { "; Secure" } else { "" };
+    let cookie = format!(
+        "{COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={SESSION_TTL_S}{secure}"
+    );
+    let mut r = Redirect::to(return_to).into_response();
+    r.headers_mut().insert(
+        header::SET_COOKIE,
+        HeaderValue::from_str(&cookie).map_err(internal)?,
+    );
+    Ok(r)
+}
+
+// ---- pages --------------------------------------------------------------------
+
+/// `GET /`.
+pub async fn home() -> Redirect {
+    Redirect::to("/devices")
+}
+
+#[derive(Deserialize)]
+pub struct ReturnTo {
+    return_to: Option<String>,
+}
+
+/// `GET /signin`.
+pub async fn signin_page(State(app): State<App>, Query(q): Query<ReturnTo>) -> Response {
+    let rt = esc(&safe_return(q.return_to.as_deref()));
+    let mut body = String::new();
+    for p in &app.oidc {
+        let _ = write!(
+            body,
+            "<a class=btn href='/auth/{id}/start?return_to={r}'>Continue with {l}</a>",
+            id = esc(&p.id),
+            l = esc(&p.label),
+            r = urlencode(&safe_return(q.return_to.as_deref()))
+        );
+    }
+    if app.github.is_some() {
+        let _ = write!(
+            body,
+            "<a class=btn href='/auth/github/start?return_to={}'>Continue with GitHub</a>",
+            urlencode(&safe_return(q.return_to.as_deref()))
+        );
+    }
+    if app.mailer.is_some() {
+        let _ = write!(
+            body,
+            "<form method=post action='/signin/email'><input type=hidden name=return_to value='{rt}'>\
+            <label>E-mail<input type=email name=email required></label><button class=primary>Send me a sign-in link</button></form>"
+        );
+    }
+    if app.config.sign_in.local {
+        let _ = write!(
+            body,
+            "<form method=post action='/signin/local'><input type=hidden name=return_to value='{rt}'>\
+            <label>E-mail<input type=email name=email required autocomplete=username></label>\
+            <label>Password<input type=password name=password required autocomplete=current-password></label>\
+            <button class=primary>Sign in</button></form>"
+        );
+    }
+    page("Sign in to Hopdir", &body)
+}
+
+#[derive(Deserialize)]
+pub struct LocalForm {
+    email: String,
+    password: String,
+    return_to: Option<String>,
+}
+
+/// `POST /signin/local`.
+pub async fn signin_local(State(app): State<App>, Form(f): Form<LocalForm>) -> Page {
+    if !app.config.sign_in.local {
+        return Err(error_page(
+            StatusCode::NOT_FOUND,
+            "Password sign-in is off on this server.",
+        ));
+    }
+    let found = app.store.password_for(&f.email).await?;
+    let ok = match &found {
+        Some((_, hash)) => crate::auth::verify_password(&f.password, hash),
+        None => {
+            // Same work either way.
+            let _ = crate::auth::verify_password(&f.password, crate::auth::dummy_hash());
+            false
+        }
+    };
+    match found {
+        Some((account, _)) if ok => {
+            sign_in(&app, &account, &safe_return(f.return_to.as_deref())).await
+        }
+        _ => Err(error_page(
+            StatusCode::UNAUTHORIZED,
+            "Wrong e-mail address or password.",
+        )),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct EmailForm {
+    email: String,
+    return_to: Option<String>,
+}
+
+/// `POST /signin/email`: sends a one-time link (and says the same whether
+/// or not an account exists).
+pub async fn signin_email(State(app): State<App>, Form(f): Form<EmailForm>) -> Page {
+    let Some(mailer) = &app.mailer else {
+        return Err(error_page(
+            StatusCode::NOT_FOUND,
+            "E-mail sign-in is off on this server.",
+        ));
+    };
+    let email = f.email.trim().to_lowercase();
+    if !email.contains('@') || email.len() > 254 {
+        return Err(error_page(
+            StatusCode::BAD_REQUEST,
+            "That is not an e-mail address.",
+        ));
+    }
+    let token = secret::token("hdm_");
+    app.store
+        .add_magic_link(&secret::hash(&token), &email, now() + LINK_TTL_S)
+        .await?;
+    let link = format!(
+        "{}/signin/link?token={token}&return_to={}",
+        app.config.public_url,
+        urlencode(&safe_return(f.return_to.as_deref()))
+    );
+    if let Err(e) = mailer.send_link(&email, &link).await {
+        tracing::warn!(error = %e, "sending a sign-in link failed");
+        return Err(error_page(
+            StatusCode::BAD_GATEWAY,
+            "The e-mail could not be sent. Try again later.",
+        ));
+    }
+    Ok(page(
+        "Check your e-mail",
+        "<p>We sent you a sign-in link. It works once, for 15 minutes.</p>",
+    ))
+}
+
+#[derive(Deserialize)]
+pub struct LinkQuery {
+    token: String,
+    return_to: Option<String>,
+}
+
+/// `GET /signin/link`.
+pub async fn signin_link(State(app): State<App>, Query(q): Query<LinkQuery>) -> Page {
+    let Some(email) = app
+        .store
+        .take_magic_link(&secret::hash(&q.token), now())
+        .await?
+    else {
+        return Err(error_page(
+            StatusCode::GONE,
+            "This link was used already or has expired.",
+        ));
+    };
+    let account = app.store.account_for_email(&email, now()).await?;
+    sign_in(&app, &account, &safe_return(q.return_to.as_deref())).await
+}
+
+/// `GET /auth/{provider}/start`.
+pub async fn oauth_start(
+    State(app): State<App>,
+    Path(provider): Path<String>,
+    Query(q): Query<ReturnTo>,
+) -> Page {
+    let (state, pending) = app
+        .states
+        .begin(&provider, &safe_return(q.return_to.as_deref()));
+    let redirect_uri = app.callback_uri(&provider);
+    let url = if provider == "github" {
+        let gh = app
+            .github
+            .as_ref()
+            .ok_or_else(|| error_page(StatusCode::NOT_FOUND, "Unknown sign-in method."))?;
+        gh.authorize_url(&redirect_uri, &state, &pending)
+    } else {
+        let p = app
+            .oidc
+            .iter()
+            .find(|p| p.id == provider)
+            .ok_or_else(|| error_page(StatusCode::NOT_FOUND, "Unknown sign-in method."))?;
+        p.authorize_url(&app.http, &redirect_uri, &state, &pending)
+            .await
+            .map_err(|e| {
+                tracing::warn!(error = %e, provider, "sign-in provider unavailable");
+                error_page(
+                    StatusCode::BAD_GATEWAY,
+                    "The sign-in provider is not reachable. Try again later.",
+                )
+            })?
+    };
+    Ok(Redirect::to(&url).into_response())
+}
+
+#[derive(Deserialize)]
+pub struct Callback {
+    code: Option<String>,
+    state: Option<String>,
+    error: Option<String>,
+}
+
+async fn oauth_finish(app: App, provider: String, cb: Callback) -> Page {
+    let pending = cb
+        .state
+        .as_deref()
+        .and_then(|s| app.states.take(s))
+        .filter(|p| p.provider == provider)
+        .ok_or_else(|| {
+            error_page(
+                StatusCode::BAD_REQUEST,
+                "This sign-in expired. Start again.",
+            )
+        })?;
+    let code = match (cb.code, cb.error) {
+        (Some(c), _) => c,
+        (None, e) => {
+            let why = e.unwrap_or_else(|| "no code".into());
+            return Err(error_page(
+                StatusCode::UNAUTHORIZED,
+                &format!("Sign-in was not completed ({why})."),
+            ));
+        }
+    };
+    let redirect_uri = app.callback_uri(&provider);
+    let identity = if provider == "github" {
+        match &app.github {
+            Some(gh) => gh.finish(&app.http, &redirect_uri, &code, &pending).await,
+            None => return Err(error_page(StatusCode::NOT_FOUND, "Unknown sign-in method.")),
+        }
+    } else {
+        match app.oidc.iter().find(|p| p.id == provider) {
+            Some(p) => p.finish(&app.http, &redirect_uri, &code, &pending).await,
+            None => return Err(error_page(StatusCode::NOT_FOUND, "Unknown sign-in method.")),
+        }
+    }
+    .map_err(|e| {
+        tracing::warn!(error = %e, provider, "sign-in failed");
+        error_page(StatusCode::UNAUTHORIZED, &e.to_string())
+    })?;
+    let account = app
+        .store
+        .account_for_identity(
+            &identity.provider,
+            &identity.subject,
+            &identity.email,
+            now(),
+        )
+        .await?;
+    sign_in(&app, &account, &pending.return_to).await
+}
+
+/// `GET /auth/{provider}/callback`.
+pub async fn oauth_callback_get(
+    State(app): State<App>,
+    Path(provider): Path<String>,
+    Query(cb): Query<Callback>,
+) -> Page {
+    oauth_finish(app, provider, cb).await
+}
+
+/// `POST /auth/{provider}/callback` (Apple's `form_post`).
+pub async fn oauth_callback_post(
+    State(app): State<App>,
+    Path(provider): Path<String>,
+    Form(cb): Form<Callback>,
+) -> Page {
+    oauth_finish(app, provider, cb).await
+}
+
+#[derive(Deserialize)]
+pub struct CodeQuery {
+    code: Option<String>,
+    /// `apple`: when not signed in, go straight to Apple instead of the
+    /// sign-in page (the apps' Apple button, ADR 0064).
+    via: Option<String>,
+}
+
+/// `GET /activate`: approve a device by its code.
+pub async fn activate_page(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(q): Query<CodeQuery>,
+) -> Page {
+    let here = match &q.code {
+        Some(c) => format!("/activate?code={}", urlencode(c)),
+        None => "/activate".to_owned(),
+    };
+    if q.via.as_deref() == Some("apple")
+        && app.oidc.iter().any(|p| p.id == "apple")
+        && session(&app, &headers).await?.is_none()
+    {
+        return Err(
+            Redirect::to(&format!("/auth/apple/start?return_to={}", urlencode(&here)))
+                .into_response(),
+        );
+    }
+    let s = require(&app, &headers, &here).await?;
+    let code = q
+        .code
+        .as_deref()
+        .map(secret::normalize_code)
+        .unwrap_or_default();
+    let mut body = format!("<p class=muted>Signed in as {}.</p>", esc(&s.account.email));
+    let found = if code.is_empty() {
+        None
+    } else {
+        app.store.login_by_code(&code, now()).await?
+    };
+    match found.filter(|l| l.status == "pending") {
+        Some(l) => {
+            let _ = write!(
+                body,
+                "<p>Add this device to your account?</p><div class=device><b>{name}</b> <span class=muted>{os}</span>\
+                 <span class=id>Device id {key}…</span></div>\
+                 <p class=muted>Approve only a device you are signing in right now. It will be able to reach your other devices.</p>{phone}\
+                 <form method=post action='/activate'><input type=hidden name=csrf value='{csrf}'>\
+                 <input type=hidden name=code value='{code}'>\
+                 <div class=choice><button name=decision value=deny>Deny</button>\
+                 <button class=primary name=decision value=approve>Approve</button></div></form>",
+                name = esc(&l.name),
+                os = esc(os_name(&l.os)),
+                key = esc(l.device_public_key.get(..16).unwrap_or("")),
+                // Phones and TVs sign in through the gateway, which needs no proof.
+                phone = if l.challenge.is_empty() {
+                    let what = if l.os == "tvos" {
+                        "an Apple TV"
+                    } else {
+                        "a phone"
+                    };
+                    format!(
+                        "<p class=muted>This is {what}. It reaches your computers through this server, \
+                         so the files it opens pass through the server (they are never stored).</p>"
+                    )
+                } else {
+                    String::new()
+                },
+                csrf = s.csrf,
+                code = esc(&code)
+            );
+        }
+        None => {
+            if !code.is_empty() {
+                body.push_str("<p class=error>That code is unknown or expired. Check the code your device shows.</p>");
+            }
+            let _ = write!(
+                body,
+                "<form method=get action='/activate'><label>Code shown by your device<input class=code type=text name=code \
+                 autocomplete=off autofocus placeholder='XXXX-XXXX' value='{}'></label><button class=primary>Continue</button></form>",
+                esc(&code)
+            );
+        }
+    }
+    let _ = write!(
+        body,
+        "<p class=foot><a href='/devices'>Your devices</a></p>"
+    );
+    Ok(page("Sign in a device", &body))
+}
+
+#[derive(Deserialize)]
+pub struct ActivateForm {
+    code: String,
+    decision: String,
+    csrf: String,
+}
+
+/// `POST /activate`.
+pub async fn activate_post(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Form(f): Form<ActivateForm>,
+) -> Page {
+    let s = require(&app, &headers, "/activate").await?;
+    check_csrf(&s, &f.csrf)?;
+    if !app.code_attempt_allowed(&s.account.id) {
+        return Err(error_page(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many wrong codes. Wait an hour and try again.",
+        ));
+    }
+    let code = secret::normalize_code(&f.code);
+    let approve = f.decision == "approve";
+    if !app
+        .store
+        .decide_login(&code, &s.account.id, approve, now())
+        .await?
+    {
+        app.code_attempt_failed(&s.account.id);
+        return Err(error_page(
+            StatusCode::NOT_FOUND,
+            "That code is unknown or expired.",
+        ));
+    }
+    let msg = if approve {
+        "<p>Done. Your device is signing in now; you can close this page.</p>"
+    } else {
+        "<p>The device was refused.</p>"
+    };
+    Ok(page(
+        if approve {
+            "Device approved"
+        } else {
+            "Device refused"
+        },
+        &format!("{msg}<p class=foot><a href='/devices'>Your devices</a></p>"),
+    ))
+}
+
+/// `GET /devices`.
+pub async fn devices_page(State(app): State<App>, headers: HeaderMap) -> Page {
+    let s = require(&app, &headers, "/devices").await?;
+    let list = app
+        .presence
+        .device_list(&s.account.id, &s.account.email, "")
+        .await?;
+    let mut body = format!("<p class=muted>Signed in as {}.</p>", esc(&s.account.email));
+    if list.devices.is_empty() {
+        body.push_str("<p>No devices yet. Run <code>hopdir login</code> on a computer.</p>");
+    } else {
+        body.push_str("<table>");
+        for d in &list.devices {
+            let _ = write!(
+                body,
+                "<tr><td><b>{name}</b> <span class=muted>{os} · {state}</span></td><td class=end>\
+                 <form method=post action='/devices/{id}/revoke'><input type=hidden name=csrf value='{csrf}'>\
+                 <button>Remove</button></form></td></tr>",
+                name = esc(&d.name),
+                os = esc(os_name(&d.os)),
+                state = match (d.kind.is_device(), d.online) {
+                    (true, true) => "online",
+                    (true, false) => "offline",
+                    (false, true) => "through this server, in use",
+                    (false, false) => "through this server",
+                },
+                id = esc(&d.id),
+                csrf = s.csrf
+            );
+        }
+        body.push_str("</table><p class=muted>Removing a device signs it out and cuts it off from your other devices at once.</p>");
+    }
+    let _ = write!(
+        body,
+        "<form method=post action='/signout'><input type=hidden name=csrf value='{}'><button>Sign out</button></form>\
+        <p class=foot><a href='/activate'>Sign in a device with a code</a></p>",
+        s.csrf
+    );
+    Ok(page("Your devices", &body))
+}
+
+#[derive(Deserialize)]
+pub struct CsrfForm {
+    csrf: String,
+}
+
+/// `POST /devices/{id}/revoke`.
+pub async fn devices_revoke(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Form(f): Form<CsrfForm>,
+) -> Page {
+    let s = require(&app, &headers, "/devices").await?;
+    check_csrf(&s, &f.csrf)?;
+    api::revoke(&app, &s.account.id, &id)
+        .await
+        .map_err(|_| error_page(StatusCode::NOT_FOUND, "No such device."))?;
+    Ok(Redirect::to("/devices").into_response())
+}
+
+/// `POST /signout`.
+pub async fn signout(State(app): State<App>, headers: HeaderMap, Form(f): Form<CsrfForm>) -> Page {
+    if let Some(s) = session(&app, &headers).await? {
+        check_csrf(&s, &f.csrf)?;
+    }
+    if let Some(token) = cookie_value(&headers) {
+        app.store.delete_session(&secret::hash(&token)).await?;
+    }
+    let mut r = Redirect::to("/signin").into_response();
+    r.headers_mut().insert(
+        header::SET_COOKIE,
+        HeaderValue::from_static("hopdir_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"),
+    );
+    Ok(r)
+}
+
+/// Failed code attempts per account in the current hour.
+#[derive(Debug, Default)]
+pub struct Attempts(std::sync::Mutex<HashMap<String, (u32, std::time::Instant)>>);
+
+impl Attempts {
+    pub(crate) fn allowed(&self, account: &str) -> bool {
+        let mut m = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        m.retain(|_, (_, t)| t.elapsed().as_secs() < 3600);
+        m.get(account)
+            .is_none_or(|(n, _)| *n < CODE_ATTEMPTS_PER_HOUR)
+    }
+
+    pub(crate) fn failed(&self, account: &str) {
+        let mut m = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        m.entry(account.to_owned())
+            .or_insert((0, std::time::Instant::now()))
+            .0 += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escaping_and_return_paths() {
+        assert_eq!(
+            esc("<a href='x'>&\""),
+            "&lt;a href=&#39;x&#39;&gt;&amp;&quot;"
+        );
+        assert_eq!(safe_return(Some("/activate?code=X")), "/activate?code=X");
+        for bad in [
+            "//evil.example",
+            "https://evil.example",
+            "\\\\evil",
+            "/\\evil",
+        ] {
+            assert_eq!(safe_return(Some(bad)), "/devices", "{bad}");
+        }
+        assert_eq!(safe_return(None), "/devices");
+    }
+
+    #[test]
+    fn cookies_are_found() {
+        let mut h = HeaderMap::new();
+        h.insert(
+            header::COOKIE,
+            HeaderValue::from_static("a=1; hopdir_session=abc; b=2"),
+        );
+        assert_eq!(cookie_value(&h).as_deref(), Some("abc"));
+    }
+}

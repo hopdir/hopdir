@@ -1,0 +1,37 @@
+[package]
+name = "hopdir-serve"
+description = "Hopdir share serving: file access, path safety, watcher, leases"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hopdir-proto.workspace = true
+blake3.workspace = true
+fastcdc.workspace = true
+zstd.workspace = true
+hopdir-net.workspace = true
+bytes.workspace = true
+compio.workspace = true
+iroh.workspace = true
+notify.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+trash.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

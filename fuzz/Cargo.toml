@@ -1,0 +1,44 @@
+# Fuzz targets for the protocol parser and the request handler (milestone 03).
+# Outside the workspace: needs nightly and cargo-fuzz. See README.md here.
+[package]
+name = "hopdir-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+arbitrary = { version = "1", features = ["derive"] }
+hopdir-proto = { path = "../crates/proto" }
+hopdir-serve = { path = "../crates/server" }
+hopdir-core = { path = "../crates/core" }
+hopdir-vfs = { path = "../crates/vfs" }
+bytes = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["rt", "rt-multi-thread"] }
+
+[[bin]]
+name = "frames"
+path = "fuzz_targets/frames.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "serve"
+path = "fuzz_targets/serve.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+
+[[bin]]
+name = "names"
+path = "fuzz_targets/names.rs"
+test = false
+doc = false
+bench = false

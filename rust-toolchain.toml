@@ -1,0 +1,7 @@
+# Pinned so every machine (Linux container, the owner's Windows and macOS) checks
+# with the same compiler and lints. See ADR 0015. Bump deliberately, in its own commit.
+[toolchain]
+channel = "1.97.0"
+profile = "minimal"
+components = ["rustfmt", "clippy"]
+targets = ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc", "aarch64-apple-darwin"]

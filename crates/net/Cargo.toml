@@ -1,0 +1,29 @@
+[package]
+name = "hopdir-net"
+description = "Hopdir peer-to-peer networking (iroh endpoint, connections, streams)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hopdir-proto.workspace = true
+bytes.workspace = true
+iroh.workspace = true
+iroh-mdns-address-lookup.workspace = true
+iroh-relay.workspace = true
+noq-proto.workspace = true
+rand.workspace = true
+rustls-pki-types.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tracing-subscriber.workspace = true

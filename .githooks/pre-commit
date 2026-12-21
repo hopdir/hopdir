@@ -1,0 +1,17 @@
+#!/bin/sh
+# Pre-commit hook: runs the full local quality gate (ADR 0014). Installed by
+# scripts/install-hooks.sh or scripts/install-hooks.ps1 (git config core.hooksPath).
+# Do not bypass it with --no-verify (AGENTS.md).
+set -e
+root="$(git rev-parse --show-toplevel)"
+
+case "$(uname -s 2>/dev/null)" in
+  MINGW*|MSYS*|CYGWIN*|Windows_NT)
+    # Git for Windows runs hooks in its bundled sh; use the PowerShell script there.
+    if command -v pwsh >/dev/null 2>&1; then ps=pwsh; else ps=powershell; fi
+    exec "$ps" -NoProfile -ExecutionPolicy Bypass -File "$root/scripts/check.ps1"
+    ;;
+  *)
+    exec "$root/scripts/check.sh"
+    ;;
+esac
