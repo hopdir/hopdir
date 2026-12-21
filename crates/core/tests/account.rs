@@ -359,3 +359,81 @@ async fn devices_find_each_other_through_the_account() {
     lap.task.await.unwrap().unwrap();
     coord.shutdown().await;
 }
+
+/// After a restart with the server gone (no internet), a device still finds
+/// the account's other devices from the list it saved, and opens their files.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn account_devices_stay_reachable_without_the_server() {
+    let dirs = tempfile::tempdir().unwrap();
+    let coord = coordinator(dirs.path()).await;
+    let share = dirs.path().join("photos");
+    std::fs::create_dir_all(&share).unwrap();
+    std::fs::write(share.join("a.jpg"), b"hello").unwrap();
+
+    let (desk, dc) = start(Home::at(dirs.path().join("desk"))).await;
+    let (lap, lc) = start(Home::at(dirs.path().join("lap"))).await;
+    match dc
+        .call(Request::Share {
+            path: share.display().to_string(),
+            name: None,
+        })
+        .await
+        .unwrap()
+    {
+        Response::Shared { .. } => {}
+        r => panic!("{r:?}"),
+    }
+    login(&coord, &dc, "desk").await;
+    login(&coord, &lc, "lap").await;
+    until("desk online at lap", Duration::from_secs(20), async || {
+        devices(&lc)
+            .await
+            .into_iter()
+            .find(|d| d.name == "desk" && d.online && d.source == "account")
+    })
+    .await;
+    assert!(lap.home.account_devices_file().exists());
+
+    // The laptop stops, the server goes away, the laptop starts again.
+    lc.call(Request::Stop).await.unwrap();
+    let lap_home = lap.home.clone();
+    lap.task.await.unwrap().unwrap();
+    drop(lap.daemon);
+    coord.shutdown().await;
+    let (lap, lc) = start(lap_home).await;
+
+    let (_, took) = until(
+        "desk online at lap without the server",
+        Duration::from_secs(20),
+        async || {
+            devices(&lc)
+                .await
+                .into_iter()
+                .find(|d| d.name == "desk" && d.online && d.source == "account")
+        },
+    )
+    .await;
+    println!("desk reachable from the restarted lap with no server after {took:?}");
+    match lc
+        .call(Request::List {
+            remote: "desk/photos".into(),
+        })
+        .await
+        .unwrap()
+    {
+        Response::Entries { entries } => {
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].name, "a.jpg");
+        }
+        r => panic!("{r:?}"),
+    }
+
+    // Signing out forgets the saved list.
+    lc.call(Request::Logout).await.unwrap();
+    assert!(!lap.home.account_devices_file().exists());
+
+    lc.call(Request::Stop).await.unwrap();
+    lap.task.await.unwrap().unwrap();
+    dc.call(Request::Stop).await.unwrap();
+    desk.task.await.unwrap().unwrap();
+}

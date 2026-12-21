@@ -941,7 +941,10 @@ impl Daemon {
         Ok(())
     }
 
-    fn on_device_list(&self, list: &DeviceList) {
+    /// Takes the account's device list. `saved` is the copy from disk, used
+    /// while the server cannot be reached: its devices are dialed at their
+    /// last known addresses, and nothing is said of when they were seen.
+    fn on_device_list(&self, list: &DeviceList, saved: bool) {
         let me = self.inst.id();
         let mut devices = Vec::new();
         let mut clients = Vec::new();
@@ -957,7 +960,9 @@ impl Daemon {
                 clients.push((key, d.name.clone()));
                 continue;
             }
-            seen.push((key, d.online, d.last_seen));
+            if !saved {
+                seen.push((key, d.online, d.last_seen));
+            }
             let addrs = d.addrs.iter().filter_map(|a| a.parse().ok()).collect();
             let dev = Device {
                 name: d.name.clone(),
@@ -969,7 +974,7 @@ impl Daemon {
             if let Some(r) = d.relay_url.as_deref().and_then(|r| r.parse().ok()) {
                 ea = ea.with_relay_url(r);
             }
-            if d.online {
+            if d.online || saved {
                 self.inst.node().add_peer_addr(ea);
             }
             devices.push(dev);
@@ -989,6 +994,11 @@ impl Daemon {
     // ---- coordinator ------------------------------------------------------
 
     fn start_cloud(self: &Arc<Self>, account: Account) {
+        // The last list first, so the account's devices are reachable on the
+        // home network before the server answers, or when it never does.
+        if let Some(list) = account.saved_devices(&self.home) {
+            self.on_device_list(&list, true);
+        }
         let (tx, mut rx) = mpsc::unbounded_channel();
         let c = coord::Coordinator::new(&account.server);
         let sync = tokio::spawn(coord::sync(
@@ -1013,7 +1023,12 @@ impl Daemon {
                             relay.clone_from(&list.relay);
                             d.use_relay(relay.as_deref()).await;
                         }
-                        d.on_device_list(&list);
+                        d.on_device_list(&list, false);
+                        if let Some(a) = lock(&d.cloud).account.clone()
+                            && let Err(e) = a.save_devices(&d.home, &list)
+                        {
+                            tracing::warn!(error = %e, "cannot save the account's devices");
+                        }
                     }
                     SyncEvent::Revoked => {
                         tracing::warn!("this device was removed from the account; signed out");
@@ -1058,6 +1073,9 @@ impl Daemon {
     fn forget_account(&self) {
         if let Err(e) = Account::remove(&self.home) {
             tracing::warn!(error = %e, "cannot delete account.toml");
+        }
+        if let Err(e) = Account::remove_devices(&self.home) {
+            tracing::warn!(error = %e, "cannot delete account-devices.json");
         }
         {
             let mut cloud = lock(&self.cloud);

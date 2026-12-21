@@ -4,6 +4,7 @@
 
 use std::io;
 
+use hopdir_proto::coord::DeviceList;
 use serde::{Deserialize, Serialize};
 
 use crate::Home;
@@ -73,6 +74,52 @@ impl Account {
     }
 }
 
+/// The account's device list as the server last sent it, with the account
+/// it belongs to. Kept on disk so that after a restart with no internet the
+/// account's devices are still allowed and dialed on the home network.
+#[derive(Serialize, Deserialize)]
+struct SavedDevices {
+    server: String,
+    email: String,
+    list: DeviceList,
+}
+
+impl Account {
+    /// Writes the last device list to `account-devices.json`.
+    pub fn save_devices(&self, home: &Home, list: &DeviceList) -> io::Result<()> {
+        home.ensure()?;
+        let saved = SavedDevices {
+            server: self.server.clone(),
+            email: self.email.clone(),
+            list: list.clone(),
+        };
+        let text = serde_json::to_vec(&saved).map_err(io::Error::other)?;
+        let file = home.account_devices_file();
+        crate::devices::write_atomic(&file, &text)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(())
+    }
+
+    /// The saved device list, if it is this account's on this server.
+    pub fn saved_devices(&self, home: &Home) -> Option<DeviceList> {
+        let text = std::fs::read(home.account_devices_file()).ok()?;
+        let saved: SavedDevices = serde_json::from_slice(&text).ok()?;
+        (saved.server == self.server && saved.email == self.email).then_some(saved.list)
+    }
+
+    /// Deletes `account-devices.json` (signed out).
+    pub fn remove_devices(home: &Home) -> io::Result<()> {
+        match std::fs::remove_file(home.account_devices_file()) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -106,5 +153,41 @@ mod tests {
         Account::remove(&home).unwrap();
         Account::remove(&home).unwrap();
         assert!(Account::load(&home).unwrap().is_none());
+    }
+
+    #[test]
+    fn saved_devices_belong_to_one_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path());
+        let a = Account {
+            server: "https://x".into(),
+            email: "a@b".into(),
+            device_id: "d".into(),
+            device_name: "laptop".into(),
+            token: "t".into(),
+        };
+        assert!(a.saved_devices(&home).is_none());
+        let list = DeviceList {
+            account: "a@b".into(),
+            you: "d".into(),
+            devices: Vec::new(),
+            relay: Some("https://relay".into()),
+        };
+        a.save_devices(&home, &list).unwrap();
+        assert_eq!(a.saved_devices(&home), Some(list));
+        // Another account, or the same one on another server, does not use it.
+        let other = Account {
+            email: "c@d".into(),
+            ..a.clone()
+        };
+        assert!(other.saved_devices(&home).is_none());
+        let elsewhere = Account {
+            server: "https://y".into(),
+            ..a.clone()
+        };
+        assert!(elsewhere.saved_devices(&home).is_none());
+        Account::remove_devices(&home).unwrap();
+        Account::remove_devices(&home).unwrap();
+        assert!(a.saved_devices(&home).is_none());
     }
 }

@@ -84,6 +84,12 @@ impl Home {
         self.dir.join("account.toml")
     }
 
+    /// `account-devices.json`: the account's devices as the server last
+    /// listed them, so they stay reachable while it cannot be reached.
+    pub fn account_devices_file(&self) -> PathBuf {
+        self.dir.join("account-devices.json")
+    }
+
     /// `config.toml`.
     pub fn config_file(&self) -> PathBuf {
         self.dir.join("config.toml")
