@@ -1,6 +1,6 @@
 # Contributing to Hopdir
 
-Thank you for looking. Bug reports, fixes and measurements are welcome.
+Thank you for looking. Bug reports, fixes and measurements are welcome. Bugs go in a GitHub issue; questions can also go to [support@hopdir.com](mailto:support@hopdir.com). A security problem goes to that address too, never to a public issue: see [SECURITY.md](SECURITY.md).
 
 By sending a change you agree that it is licensed under the license of the code it changes: Apache 2.0, or the AGPL for `crates/coordinator` (see [LICENSE](LICENSE)).
 

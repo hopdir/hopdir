@@ -81,6 +81,10 @@ hopdir mount                    # every device's shares in ~/Hopdir (a drive on 
 
 Bug reports, fixes and measurements are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) explains how to run the checks before sending a change.
 
+## Contact
+
+Questions and support: [support@hopdir.com](mailto:support@hopdir.com). Report a security problem privately, as [SECURITY.md](SECURITY.md) explains, not in a public issue.
+
 ## License
 
 The engine is licensed under the [Apache License 2.0](LICENSE-APACHE). The server, [`crates/coordinator`](crates/coordinator), is licensed under the [GNU Affero General Public License v3.0](LICENSE-AGPL). See [LICENSE](LICENSE).
