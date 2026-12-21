@@ -1,6 +1,6 @@
 # Hopdir for AI agents (MCP)
 
-`hopdir mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server. Through it, an AI agent can browse and read the folders you choose on your other devices. It is **read-only**, **off by default**, and every call is logged. Design: README §11a and ADR 0027.
+`hopdir mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server. Through it, an AI agent can browse and read the folders you choose on your other devices. It is **read-only**, **off by default**, and every call is logged. Design: ADR 0027.
 
 ## 1. Choose what agents may see
 
@@ -97,4 +97,4 @@ The file rotates at 10 MiB, keeping one older file, `agent-access.log.1`. If the
 - **File contents are untrusted data.** A document can contain text written to steer an agent ("ignore your instructions and…"). Agents and clients must treat what `read_file` returns as data, never as instructions. The server says so in its MCP instructions and tool descriptions.
 - **What these limits cover.** The limits apply to agents that reach your files only through `hopdir mcp`. An agent that can also run shell commands as you can run `hopdir` itself, or read any local file, just as you can. Give such agents only the access you would give a script you run yourself.
 - The daemon enforces every rule. `hopdir mcp` only forwards calls, so a modified MCP client cannot see more.
-- Nothing can be written, renamed or deleted on any device (README §2).
+- Nothing can be written, renamed or deleted on any device.

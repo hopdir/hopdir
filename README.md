@@ -1,25 +1,41 @@
 <p align="center">
-  <img src="https://hopdir.com/favicon.svg" width="96" alt="Hopdir logo">
+  <img src="docs/assets/logo.svg" width="96" alt="Hopdir logo">
 </p>
 
 <h1 align="center">Hopdir</h1>
 
 <p align="center"><b>Every folder on every computer, in one place.</b></p>
 
-<p align="center"><a href="https://hopdir.com">hopdir.com</a></p>
+<p align="center">
+  <a href="https://hopdir.com">Website</a> ·
+  <a href="docs/self-hosting.md">Self-hosting</a> ·
+  <a href="docs/protocol.md">Protocol</a> ·
+  <a href="CONTRIBUTING.md">Contributing</a>
+</p>
 
 ---
 
-Hopdir joins the folders on your Windows, macOS and Linux machines into one place. Files stay on the computer they live on and travel directly between your machines, encrypted, with no cloud copy in the middle.
+Hopdir shows the folders of all your Windows, macOS and Linux computers as one drive. Files stay on the computer they live on. When you open one, it travels directly between your machines, encrypted, with no cloud copy in the middle.
 
-This repository is Hopdir's engine: everything that touches your files and the network. You can read it, build it and run it yourself, including your own server.
+This repository is Hopdir's engine: the background service, the command-line client, the virtual drive, the network protocol and the server. It is everything that touches your files, your keys and the network, so you can read it, build it and run it yourself, including your own server.
+
+> **Status:** early access. Hopdir is in daily use on Windows and macOS. The protocol is versioned and negotiated between devices, but it may still change before 1.0.
+
+## How it works
+
+- **Direct, encrypted connections.** Devices talk over QUIC with TLS 1.3 ([iroh](https://github.com/n0-computer/iroh)). Each device has its own Ed25519 key and only accepts devices on its allow-list.
+- **Nothing is uploaded.** The server only signs you in and tells your devices how to find each other. When two computers cannot connect directly, a relay passes their encrypted traffic along without being able to read it. Phones away from home reach your computers through the server, which forwards files without storing them; on the home network they connect directly ([details](docs/self-hosting.md#phones)).
+- **A real drive.** Shared folders appear in Explorer, Finder or your file manager: a drive through [Dokany](https://github.com/dokan-dev/dokany) on Windows, a local NFS mount on macOS (nothing to install), FUSE on Linux.
+- **Safe by default.** Other devices may only read until you allow more. Deleting moves files to the owner's Trash or Recycle Bin, never removes them for good.
+
+The details are in the [protocol specification](docs/protocol.md).
 
 ## What is here
 
 | Crate | What it does |
 |---|---|
 | [`proto`](crates/proto) | Wire protocol types, versioning and encoding ([spec](docs/protocol.md)) |
-| [`net`](crates/net) | Peer-to-peer networking over QUIC (iroh): connections and streams |
+| [`net`](crates/net) | Peer-to-peer networking over QUIC: connections and streams |
 | [`server`](crates/server) | Serving shared folders: file access, path safety, watcher, leases |
 | [`cache`](crates/cache) | The encrypted on-disk block cache and metadata index |
 | [`vfs`](crates/vfs) | The virtual file system and the mount on each OS |
@@ -27,24 +43,43 @@ This repository is Hopdir's engine: everything that touches your files and the n
 | [`daemon`](crates/daemon) | `hopdird`, the background service on each computer |
 | [`ipc`](crates/ipc) | The daemon's local API (Unix socket / named pipe) |
 | [`cli`](crates/cli) | `hopdir`, the command-line client |
-| [`mcp`](crates/mcp) | Access for AI agents over MCP ([docs](docs/mcp.md)) |
+| [`mcp`](crates/mcp) | Read-only access for AI agents over MCP ([docs](docs/mcp.md)) |
 | [`coordinator`](crates/coordinator) | `hopdir-server`: sign-in, discovery, the relay and the phone gateway |
-| [`testnet`](crates/testnet) | Network simulation tests (Linux only) |
+| [`testnet`](crates/testnet) | Network simulation tests with NATs and bad links (Linux only) |
 
-The desktop app (Windows and macOS), the iPhone, Android and Apple TV apps are built on this engine. They are not in this repository. Get them from [hopdir.com](https://hopdir.com) and the app stores.
-
-## Run your own server
-
-`hopdir-server` runs in Docker with a few lines of configuration: see [docs/self-hosting.md](docs/self-hosting.md) and [`deploy/`](deploy). Then sign in with `hopdir login --server <your url>`, or point the apps at it.
+The desktop app for Windows and macOS and the iPhone, Android and Apple TV apps are built on this engine. They are not in this repository: get them from [hopdir.com](https://hopdir.com).
 
 ## Build
+
+You need [rustup](https://rustup.rs). The first `cargo` command installs the pinned toolchain from `rust-toolchain.toml`.
 
 ```bash
 cargo build --release -p hopdir-cli -p hopdir-daemon   # hopdir and hopdird
 cargo build --release -p hopdir-coordinator            # hopdir-server
 ```
 
-The first `cargo` command reads `rust-toolchain.toml` and installs the pinned toolchain. To run the checks and send changes, see [CONTRIBUTING.md](CONTRIBUTING.md).
+To mount the drive, Linux needs the `fuse3` package and Windows needs Dokany.
+
+## Quick start
+
+On each computer, with `hopdir` and `hopdird` on your `PATH`:
+
+```bash
+hopdir service install          # run hopdird in the background (macOS, Linux)
+hopdir login                    # sign in to hopdir.com; add --server <url> for your own server
+hopdir share ~/Pictures         # share a folder with your other devices
+hopdir mount                    # every device's shares in ~/Hopdir (a drive on Windows)
+```
+
+`hopdir --help` lists every command, such as `ls`, `cp`, `put` and `access`.
+
+## Run your own server
+
+`hopdir-server` runs in Docker with a few lines of configuration: see [docs/self-hosting.md](docs/self-hosting.md) and [`deploy/`](deploy). Self-hosting is fully supported and free.
+
+## Contributing
+
+Bug reports, fixes and measurements are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) explains how to run the checks before sending a change.
 
 ## License
 

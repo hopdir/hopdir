@@ -152,7 +152,7 @@ Ranges: `0x0001–0x00FF` session · `0x0100–0x01FF` read operations · `0x020
 | 18 | `CROSS_DEVICE` | a rename between two disks; copy and delete instead |
 | 19 | `NO_TRASH` | the owner could not move it to the Trash; nothing was deleted |
 
-There is no permanent-delete operation, by design (README §2). `TRASH` moves to the owner's Trash.
+There is no permanent-delete operation, by design. `TRASH` moves to the owner's Trash.
 
 ## 7. File operations
 
@@ -168,7 +168,7 @@ A **Windows** owner also refuses names that:
 - end with a dot or a space;
 - are device names (`CON`, `NUL.txt`, `COM1`, `LPT¹`…).
 
-A Linux or macOS owner serves such names as ordinary files, and clients map names they cannot represent (README §12).
+A Linux or macOS owner serves such names as ordinary files, and clients map names they cannot represent.
 
 **Links.** The owner follows symbolic links and junctions only when the target stays inside the share. Links leaving the share are refused (`PERMISSION_DENIED`) and left out of listings. Entries whose names are not valid UTF-8 are also left out.
 

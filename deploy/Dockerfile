@@ -1,5 +1,5 @@
-# hopdir-server: the coordinator and the embedded relay (README §5.7,
-# ADR 0025). Build from the repository root:
+# hopdir-server: the coordinator and the embedded relay
+# (ADR 0025). Build from the repository root:
 #   docker build -f deploy/Dockerfile -t hopdir-server .
 
 FROM rust:1.97-slim-bookworm AS build

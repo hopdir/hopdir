@@ -64,4 +64,4 @@ If scripts are blocked by the execution policy, run them with `powershell -Execu
 
 ## Code comments
 
-Comments mention decision records such as "ADR 0025". Those records are kept with the apps and are not published here yet.
+Comments mention decision records such as "ADR 0025" and sections of the design document such as "README §9". Both are kept with the apps and are not published here yet.

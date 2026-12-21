@@ -1,4 +1,4 @@
-# hopdir-server configuration (README §5.7, docs/self-hosting.md).
+# hopdir-server configuration (docs/self-hosting.md).
 # Secrets can be written inline or as "env:NAME" to read them from the
 # environment. HOPDIR_PUBLIC_URL, HOPDIR_DATABASE, HOPDIR_LISTEN and
 # HOPDIR_GATEWAY_DIR override the settings of the same name.

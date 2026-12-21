@@ -1,6 +1,6 @@
 # Self-hosting the Hopdir server
 
-`hopdir-server` is the coordinator (accounts, device list, presence) plus the relay, which is the encrypted fallback path between your devices. Files never go through it (README §5.7, ADR 0025). This guide runs it with Docker Compose behind Caddy, which gets the HTTPS certificate by itself.
+`hopdir-server` is the coordinator (accounts, device list, presence) plus the relay, which is the encrypted fallback path between your devices. Files never go through it (ADR 0025). This guide runs it with Docker Compose behind Caddy, which gets the HTTPS certificate by itself.
 
 ## What you need
 
