@@ -143,6 +143,11 @@ async fn sign_in(c: &Coordinator, browser: &reqwest::Client, name: &str) -> Devi
         .await
         .unwrap();
     assert!(page.contains(name), "{page}");
+    // The page shows the code as the device does, to compare.
+    assert!(
+        page.contains(&format!("<p class=code>{}</p>", started.user_code)),
+        "{page}"
+    );
     let r = browser
         .post(format!("{}/activate", base(c)))
         .form(&[

@@ -517,6 +517,7 @@ pub async fn activate_page(
                 body,
                 "<p>Add this device to your account?</p><div class=device><b>{name}</b> <span class=muted>{os}</span>\
                  <span class=id>Device id {key}…</span></div>\
+                 <p class=muted>Check that the device shows this code:</p><p class=code>{code}</p>\
                  <p class=muted>Approve only a device you are signing in right now. It will be able to reach your other devices.</p>{phone}\
                  <form method=post action='/activate'><input type=hidden name=csrf value='{csrf}'>\
                  <input type=hidden name=code value='{code}'>\

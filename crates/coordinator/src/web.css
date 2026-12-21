@@ -50,6 +50,7 @@ button.primary:hover { box-shadow: 0 12px 36px -8px rgba(34, 211, 238, .55); }
 .device { margin: 0 0 14px; padding: 14px 16px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg-2); overflow-wrap: anywhere; }
 .device b { font-size: 18px; }
 .device .id { display: block; font: 12px var(--mono); color: var(--muted); }
+.code { margin: 4px 0 18px; font: 600 28px var(--mono); letter-spacing: 0.18em; }
 table { width: 100%; margin-bottom: 14px; border-collapse: collapse; }
 td { padding: 12px 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
 td .muted { display: block; }
