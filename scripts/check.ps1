@@ -1,12 +1,14 @@
-# Local quality gate (ADR 0014, ADR 0015). Run before every commit; the
-# pre-commit hook runs it for you. Usage: scripts\check.ps1 [-All] [-Fast]
-#
-# It runs rustfmt, clippy, the tests and the cross-target pass, or nothing
-# when only docs changed.
-#   -All   run every step whatever changed (use it for the milestone-end run)
-#   -Fast  skip the cross-target lint pass (never use it for the milestone-end run)
+# Local quality gate (ADR 0014, ADR 0015, ADR 0084). The pre-commit hook runs
+# it as it is: rustfmt and clippy for this computer, or nothing when only
+# docs changed. Usage: scripts\check.ps1 [-All] [-Tests] [-Cross] [-Full]
+#   -All    run every step whatever changed
+#   -Tests  also run the tests for this computer
+#   -Cross  also lint the other desktop targets (Windows, Linux, macOS)
+#   -Full   -All and -Tests: run it before sending a change
 # Works in Windows PowerShell 5.1 and PowerShell 7+. Keep this file ASCII-only.
-param([switch]$All, [switch]$Fast)
+# -Fast is accepted and ignored: skipping the cross-target pass is the default now.
+param([switch]$All, [switch]$Tests, [switch]$Cross, [switch]$Full, [switch]$Fast)
+if ($Full) { $All = $true; $Tests = $true }
 
 $ErrorActionPreference = 'Stop'
 Set-Location (Join-Path $PSScriptRoot '..')
@@ -92,9 +94,9 @@ Invoke-Step 'rustfmt' @('cargo', 'fmt', '--all', '--', '--check')
 Invoke-Step "clippy (host: $hostTarget)" @('cargo', 'clippy', '--workspace', '--all-targets', '--locked', '--', '-D', 'warnings')
 # The test programs run side by side (scripts/run-tests.mjs); many of them wait
 # on real timers, so one after another took several times longer.
-Invoke-Step 'tests' @('node', 'scripts/run-tests.mjs')
+if ($Tests) { Invoke-Step 'tests' @('node', 'scripts/run-tests.mjs') }
 
-if (-not $Fast) {
+if ($Cross) {
     $crossCc = Find-Tool $env:HOPDIR_CROSS_CC @('clang')
     $crossAr = Find-Tool $env:HOPDIR_CROSS_AR @('llvm-ar')
     if (-not $crossCc -or -not $crossAr) {

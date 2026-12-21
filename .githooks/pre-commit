@@ -1,5 +1,5 @@
 #!/bin/sh
-# Pre-commit hook: runs the full local quality gate (ADR 0014). Installed by
+# Pre-commit hook: runs the quick local quality gate (ADR 0014, ADR 0084). Installed by
 # scripts/install-hooks.sh or scripts/install-hooks.ps1 (git config core.hooksPath).
 # Do not bypass it with --no-verify (AGENTS.md).
 set -e

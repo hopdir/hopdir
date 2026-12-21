@@ -6,9 +6,9 @@ By sending a change you agree that it is licensed under the license of the code 
 
 ## Running the checks
 
-There is no hosted CI yet. The local check script is the quality gate: run it before **every** commit. The pre-commit hook runs it for you once it is installed.
+There is no hosted CI yet. The local check script is the quality gate. The pre-commit hook runs it before **every** commit once it is installed, in its quick form (steps 1 and 2). Run it with `--full` before you send a change.
 
-It runs, in order:
+Its steps, in order (3 only with `--tests` or `--full`, 4 only with `--cross`):
 
 1. `cargo fmt --all -- --check`
 2. `cargo clippy --workspace --all-targets --locked -- -D warnings` for the host
@@ -33,16 +33,18 @@ Desktop targets: `x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`, `aarch64-
 
 ```bash
 scripts/install-hooks.sh   # once per clone
-scripts/check.sh           # everything, or nothing when only docs changed
-scripts/check.sh --fast    # skip the cross-target pass (quick local loop only)
+scripts/check.sh           # quick: rustfmt and clippy, or nothing when only docs changed
+scripts/check.sh --full    # every step and the tests: run it before sending a change
+scripts/check.sh --cross   # plus clippy for the other OS targets
 ```
 
 ### Windows (PowerShell)
 
 ```powershell
 .\scripts\install-hooks.ps1   # once per clone
-.\scripts\check.ps1           # full gate
-.\scripts\check.ps1 -Fast     # skip the cross-target pass
+.\scripts\check.ps1           # quick
+.\scripts\check.ps1 -Full     # every step and the tests
+.\scripts\check.ps1 -Cross    # plus clippy for the other OS targets
 ```
 
 If scripts are blocked by the execution policy, run them with `powershell -ExecutionPolicy Bypass -File .\scripts\check.ps1`. The hook does this itself.

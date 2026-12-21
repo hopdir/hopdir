@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Local quality gate (ADR 0014, ADR 0015). Run before every commit; the
-# pre-commit hook runs it for you. Usage: scripts/check.sh [--all] [--fast]
-#
-# It runs rustfmt, clippy, the tests and the cross-target pass, or nothing
-# when only docs changed.
-#   --all   run every step whatever changed (use it for the milestone-end run)
-#   --fast  skip the cross-target lint pass (never use it for the milestone-end run)
+# Local quality gate (ADR 0014, ADR 0015, ADR 0084). The pre-commit hook runs
+# it as it is: rustfmt and clippy for this computer, or nothing when only
+# docs changed. Usage: scripts/check.sh [--all] [--tests] [--cross] [--full]
+#   --all    run every step whatever changed
+#   --tests  also run the tests for this computer
+#   --cross  also lint the other desktop targets (Windows, Linux, macOS)
+#   --full   --all and --tests: run it before sending a change
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -13,12 +13,16 @@ cd "$(dirname "$0")/.."
 # Every target we ship desktop binaries for; must match rust-toolchain.toml.
 TARGETS=(x86_64-unknown-linux-gnu x86_64-pc-windows-msvc aarch64-apple-darwin)
 
-fast=0
+tests=0
+cross=0
 all=0
 for arg in "$@"; do
   case "$arg" in
-    --fast) fast=1 ;;
+    --tests) tests=1 ;;
+    --cross) cross=1 ;;
+    --full) all=1; tests=1 ;;
     --all) all=1 ;;
+    --fast) ;; # the default now
     *) echo "unknown argument: $arg" >&2; exit 2 ;;
   esac
 done
@@ -91,10 +95,12 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 
 # The test programs run side by side (scripts/run-tests.mjs); many of them wait
 # on real timers, so one after another took several times longer.
+if [ "$tests" -eq 1 ]; then
 step "tests"
 node scripts/run-tests.mjs
+fi
 
-if [ "$fast" -eq 0 ] && [ "$rust" -eq 1 ]; then
+if [ "$cross" -eq 1 ]; then
   CROSS_CC="$(find_tool "${HOPDIR_CROSS_CC:-}" clang clang-20 clang-19 clang-18 clang-17)" || {
     echo "clang not found; it is needed for the cross-target pass (see CONTRIBUTING.md)." >&2; exit 1; }
   CROSS_AR="$(find_tool "${HOPDIR_CROSS_AR:-}" llvm-ar llvm-ar-20 llvm-ar-19 llvm-ar-18 llvm-ar-17)" || {
