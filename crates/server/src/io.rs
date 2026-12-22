@@ -6,6 +6,10 @@
 //! those threads as a small actor. It accepts read jobs from any thread and
 //! keeps several reads in flight on the same file.
 //!
+//! On Linux before 5.13 the polling fallback is used instead of io_uring:
+//! compio's io_uring driver needs multishot poll, which came with 5.13
+//! (ADR 0093).
+//!
 //! **Metadata** (resolve, stat, list) uses ordinary blocking calls on
 //! tokio's blocking pool. Path resolution needs the OS's `canonicalize`
 //! anyway, and those calls are short.
@@ -13,7 +17,7 @@
 use std::{io, num::NonZeroUsize, path::PathBuf, sync::Arc};
 
 use bytes::{Bytes, BytesMut};
-use compio::io::AsyncReadAt;
+use compio::{driver::ProactorBuilder, io::AsyncReadAt};
 use tokio::sync::{mpsc, oneshot};
 
 /// Size of one disk read. Large reads keep the disk busy with few calls.
@@ -37,8 +41,17 @@ impl std::fmt::Debug for Io {
 impl Io {
     /// Starts `threads` I/O threads.
     pub fn new(threads: NonZeroUsize) -> io::Result<Self> {
+        #[cfg(target_os = "linux")]
+        let proactor = linux::proactor();
+        #[cfg(not(target_os = "linux"))]
+        let proactor = ProactorBuilder::new();
+        Self::with_proactor(threads, proactor)
+    }
+
+    fn with_proactor(threads: NonZeroUsize, proactor: ProactorBuilder) -> io::Result<Self> {
         let dispatcher = compio::dispatcher::Dispatcher::builder()
             .worker_threads(threads)
+            .proactor_builder(proactor)
             .thread_names(|i| format!("hopdir-io-{i}"))
             .build()?;
         Ok(Self {
@@ -67,6 +80,52 @@ impl Io {
             jobs: jobs_tx,
             _io: self.clone(),
         })
+    }
+}
+
+/// Which compio driver the running Linux kernel can take (ADR 0093).
+#[cfg(any(target_os = "linux", test))]
+mod linux {
+    use compio::driver::{DriverType, ProactorBuilder};
+
+    /// The first kernel with multishot poll (`IORING_POLL_ADD_MULTI`).
+    /// compio's io_uring driver waits for wake-ups with it. An older kernel
+    /// answers `EINVAL`, which compio 0.19 ignores and retries at once, so
+    /// each I/O thread would use a whole core while idle.
+    const MULTISHOT_POLL: (u32, u32) = (5, 13);
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn proactor() -> ProactorBuilder {
+        let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+        let release = release.trim();
+        if !has_multishot_poll(release) {
+            tracing::info!(
+                kernel = release,
+                "kernel older than 5.13: reading files without io_uring"
+            );
+        }
+        proactor_for(release)
+    }
+
+    /// compio's own choice on a new enough kernel, else its polling driver.
+    pub(super) fn proactor_for(release: &str) -> ProactorBuilder {
+        let mut builder = ProactorBuilder::new();
+        if !has_multishot_poll(release) {
+            builder.driver_type(DriverType::Poll);
+        }
+        builder
+    }
+
+    /// Whether a kernel release such as `5.11.0-49-generic` has multishot
+    /// poll. A release that cannot be read counts as too old: polling works
+    /// on every kernel.
+    pub(super) fn has_multishot_poll(release: &str) -> bool {
+        let mut parts = release.split(|c: char| !c.is_ascii_digit());
+        let mut number = || parts.next().and_then(|p| p.parse::<u32>().ok());
+        match (number(), number()) {
+            (Some(major), Some(minor)) => (major, minor) >= MULTISHOT_POLL,
+            _ => false,
+        }
     }
 }
 
@@ -185,6 +244,72 @@ mod tests {
 
     fn io() -> Io {
         Io::new(NonZeroUsize::new(2).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn io_uring_only_from_kernel_5_13() {
+        for old in ["5.11.0-49-generic", "5.12.19", "4.19.0-27-amd64", "3.10.0"] {
+            assert!(!linux::has_multishot_poll(old), "{old}");
+        }
+        for new in [
+            "5.13.0",
+            "5.15.0-1-generic",
+            "6.8.0-31-generic",
+            "6.1",
+            "7.0-rc1",
+        ] {
+            assert!(linux::has_multishot_poll(new), "{new}");
+        }
+        for unknown in ["", "linux", "5", "5.x"] {
+            assert!(!linux::has_multishot_poll(unknown), "{unknown}");
+        }
+    }
+
+    #[tokio::test]
+    async fn reads_with_the_driver_for_an_old_kernel() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f");
+        let data: Vec<u8> = (0..2 * CHUNK + 17).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+        let threads = NonZeroUsize::new(2).unwrap();
+        let io = Io::with_proactor(threads, linux::proactor_for("5.11.0-49-generic")).unwrap();
+        let f = io.open(path).await.unwrap();
+        let pending: Vec<_> = (0..3).map(|i| f.read((i * CHUNK) as u64, CHUNK)).collect();
+        let mut got = Vec::new();
+        for p in pending {
+            got.extend_from_slice(&p.wait().await.unwrap());
+        }
+        assert_eq!(got, data);
+    }
+
+    /// The bug behind ADR 0093: idle I/O threads that never slept.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn idle_threads_sleep() {
+        /// Processor time of this process's I/O threads, in clock ticks
+        /// (100 per second).
+        fn ticks() -> u64 {
+            let mut sum = 0;
+            for task in std::fs::read_dir("/proc/self/task").unwrap().flatten() {
+                // A thread of another test may end while we look.
+                let Ok(stat) = std::fs::read_to_string(task.path().join("stat")) else {
+                    continue;
+                };
+                let (name, rest) = stat.rsplit_once(") ").unwrap();
+                if name.contains("(hopdir-io-") {
+                    let fields: Vec<&str> = rest.split(' ').collect();
+                    sum += fields[11].parse::<u64>().unwrap() + fields[12].parse::<u64>().unwrap();
+                }
+            }
+            sum
+        }
+        let two = NonZeroUsize::new(2).unwrap();
+        let _this_kernel = io();
+        let _old_kernel = Io::with_proactor(two, linux::proactor_for("5.11.0")).unwrap();
+        let before = ticks();
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let used = ticks().saturating_sub(before);
+        assert!(used < 50, "idle I/O threads used {used} ticks in a second");
     }
 
     #[tokio::test]
