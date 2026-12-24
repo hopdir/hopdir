@@ -11,6 +11,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{Html, IntoResponse, Redirect, Response},
 };
+use hopdir_proto::coord::PlanState;
 use serde::Deserialize;
 
 use crate::{
@@ -21,6 +22,8 @@ use crate::{
 const COOKIE: &str = "hopdir_session";
 const SESSION_TTL_S: i64 = 30 * 24 * 3600;
 const LINK_TTL_S: i64 = 15 * 60;
+/// Makes the browser forget its session.
+const NO_COOKIE: &str = "hopdir_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0";
 /// Wrong codes allowed per account per hour.
 const CODE_ATTEMPTS_PER_HOUR: u32 = 20;
 
@@ -430,6 +433,12 @@ async fn oauth_finish(app: App, provider: String, cb: Callback) -> Page {
         (Some(c), _) => c,
         (None, e) => {
             let why = e.unwrap_or_else(|| "no code".into());
+            if pending.delete.is_some() {
+                return Err(error_page(
+                    StatusCode::UNAUTHORIZED,
+                    "Apple did not confirm, so nothing was deleted.",
+                ));
+            }
             return Err(error_page(
                 StatusCode::UNAUTHORIZED,
                 &format!("Sign-in was not completed ({why})."),
@@ -437,6 +446,9 @@ async fn oauth_finish(app: App, provider: String, cb: Callback) -> Page {
         }
     };
     let redirect_uri = app.callback_uri(&provider);
+    if let Some(account_id) = &pending.delete {
+        return delete_with_apple(&app, account_id, &redirect_uri, &code, &pending).await;
+    }
     let identity = if provider == "github" {
         match &app.github {
             Some(gh) => gh.finish(&app.http, &redirect_uri, &code, &pending).await,
@@ -676,7 +688,7 @@ pub async fn devices_page(State(app): State<App>, headers: HeaderMap) -> Page {
     let _ = write!(
         body,
         "<form method=post action='/signout'><input type=hidden name=csrf value='{}'><button>Sign out</button></form>\
-        <p class=foot><a href='/activate'>Sign in a device with a code</a></p>",
+        <p class=foot><a href='/activate'>Sign in a device with a code</a> · <a href='/account/delete'>Delete account</a></p>",
         s.csrf
     );
     Ok(page("Your devices", &body))
@@ -685,7 +697,6 @@ pub async fn devices_page(State(app): State<App>, headers: HeaderMap) -> Page {
 /// The account's trial or subscription, for the devices page (ADR 0083).
 fn plan_line(access: &crate::billing::Access) -> Option<String> {
     use crate::billing::Access;
-    use hopdir_proto::coord::PlanState;
     let link = |url: &Option<String>, text: &str| {
         url.as_deref()
             .map(|u| format!(" <a href='{}'>{text}</a>", esc(u)))
@@ -743,10 +754,144 @@ pub async fn signout(State(app): State<App>, headers: HeaderMap, Form(f): Form<C
         app.store.delete_session(&secret::hash(&token)).await?;
     }
     let mut r = Redirect::to("/signin").into_response();
-    r.headers_mut().insert(
-        header::SET_COOKIE,
-        HeaderValue::from_static("hopdir_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"),
+    r.headers_mut()
+        .insert(header::SET_COOKIE, HeaderValue::from_static(NO_COOKIE));
+    Ok(r)
+}
+
+// ---- deleting the account (ADR 0096) ------------------------------------------
+
+/// `GET /account/delete`: what goes, and the button.
+pub async fn delete_page(State(app): State<App>, headers: HeaderMap) -> Page {
+    let s = require(&app, &headers, "/account/delete").await?;
+    let apple = api::apple_of(&app, &s.account.id).await?.is_some();
+    let access =
+        crate::billing::access(&app.store, &app.config.billing, &s.account.id, now()).await?;
+    let mut body = format!(
+        "<p class=muted>Signed in as {}.</p>\
+         <p>This deletes your account on this server: your e-mail address, your ways to sign in and the list of your \
+         devices. All your devices are signed out at once.</p>\
+         <p>The files on your computers stay where they are. This cannot be undone.</p>",
+        email(&s.account.email)
     );
+    if let Some(p) = access.plan().filter(|p| p.state == PlanState::Paid) {
+        let _ = write!(
+            body,
+            "<p class=error>Deleting the account does not cancel your subscription. Cancel it first{}.</p>",
+            p.manage_url
+                .map(|u| format!(" <a href='{}'>here</a>", esc(&u)))
+                .unwrap_or_default()
+        );
+    }
+    let form = |how: &str, class: &str, label: &str| {
+        format!(
+            "<form method=post action='/account/delete'><input type=hidden name=csrf value='{}'>\
+             <button class='{class}' name=how value={how}>{label}</button></form>",
+            s.csrf
+        )
+    };
+    if apple {
+        body.push_str(
+            "<p class=muted>You sign in with Apple. Apple asks you to confirm, and Hopdir then also gives up its access \
+             to your Apple Account.</p>",
+        );
+        body.push_str(&form("apple", "danger", "Confirm with Apple and delete"));
+        body.push_str(&form("plain", "", "Delete without Apple"));
+    } else {
+        body.push_str(&form("plain", "danger", "Delete my account"));
+    }
+    body.push_str("<p class=foot><a href='/devices'>Keep my account</a></p>");
+    Ok(page("Delete account", &body))
+}
+
+#[derive(Deserialize)]
+pub struct DeleteForm {
+    csrf: String,
+    /// `apple`: confirm there first; `plain`: delete now.
+    how: String,
+}
+
+/// `POST /account/delete`.
+pub async fn delete_post(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Form(f): Form<DeleteForm>,
+) -> Page {
+    let s = require(&app, &headers, "/account/delete").await?;
+    check_csrf(&s, &f.csrf)?;
+    if f.how != "apple" {
+        return delete_now(&app, &s.account.id, None).await;
+    }
+    let Some(apple) = api::apple_of(&app, &s.account.id).await? else {
+        return Err(error_page(
+            StatusCode::BAD_REQUEST,
+            "This account does not sign in with Apple.",
+        ));
+    };
+    let (state, pending) = app.states.begin_delete("apple", &s.account.id);
+    let url = apple
+        .authorize_url(&app.http, &app.callback_uri("apple"), &state, &pending)
+        .await
+        .map_err(|e| {
+            tracing::warn!(error = %e, "Apple unavailable");
+            error_page(
+                StatusCode::BAD_GATEWAY,
+                "Apple is not reachable, so nothing was deleted. Try again later.",
+            )
+        })?;
+    Ok(Redirect::to(&url).into_response())
+}
+
+/// Back from Apple. Its answer is a cross-site POST without our cookie, so
+/// the account comes from the flow that the signed-in form started.
+async fn delete_with_apple(
+    app: &App,
+    account_id: &str,
+    redirect_uri: &str,
+    code: &str,
+    pending: &crate::auth::Pending,
+) -> Page {
+    let Some(apple) = api::apple_of(app, account_id).await? else {
+        return Err(error_page(
+            StatusCode::GONE,
+            "This account is gone already.",
+        ));
+    };
+    let grant = apple
+        .finish_grant(&app.http, redirect_uri, code, pending)
+        .await
+        .map_err(|e| {
+            tracing::warn!(error = %e, "Apple's answer for deleting an account refused");
+            error_page(
+                StatusCode::UNAUTHORIZED,
+                "Apple did not confirm, so nothing was deleted. Try again.",
+            )
+        })?;
+    if !api::is_own_grant(app, account_id, &grant).await? {
+        return Err(error_page(
+            StatusCode::CONFLICT,
+            "That is another Apple Account than the one you sign in to Hopdir with. Nothing was deleted.",
+        ));
+    }
+    delete_now(app, account_id, Some(grant)).await
+}
+
+async fn delete_now(app: &App, account_id: &str, grant: Option<crate::auth::Grant>) -> Page {
+    let apple_left = api::delete_account(app, account_id, grant)
+        .await
+        .map_err(|_| internal("deleting an account failed"))?;
+    let mut body =
+        "<p>Your account is deleted and your devices are signed out. You can close this page.</p>"
+            .to_owned();
+    if apple_left {
+        body.push_str(
+            "<p class=muted>Your Apple Account still lists Hopdir. To remove it, open Settings on your iPhone, tap your \
+             name, then Sign in with Apple, choose Hopdir and tap Delete.</p>",
+        );
+    }
+    let mut r = page("Account deleted", &body);
+    r.headers_mut()
+        .insert(header::SET_COOKIE, HeaderValue::from_static(NO_COOKIE));
     Ok(r)
 }
 

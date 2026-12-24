@@ -149,6 +149,14 @@ impl Presence {
         self.broadcast(account_id).await
     }
 
+    /// Cuts off every device of a deleted account at once.
+    pub fn revoke_account(&self, account_id: &str) {
+        let sessions = self.lock().accounts.remove(account_id);
+        for s in sessions.into_iter().flat_map(HashMap::into_values) {
+            let _ = s.tx.send(ServerEvent::Revoked);
+        }
+    }
+
     /// The account's device list as `you` sees it.
     pub async fn device_list(
         &self,

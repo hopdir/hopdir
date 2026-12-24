@@ -215,6 +215,45 @@ async fn exercise(store: &Store) {
             .unwrap()
             .is_none()
     );
+
+    // Deleting an account takes all it has with it, and nothing of others.
+    store
+        .account_for_identity("apple", "sub-1", "you@example.com", now)
+        .await
+        .unwrap();
+    assert_eq!(store.identities(&a.id, "apple").await.unwrap(), ["sub-1"]);
+    store.set_password(&a.id, "hash").await.unwrap();
+    store.add_session("s3", &a.id, now + 10).await.unwrap();
+    store
+        .add_magic_link("m3", "you@example.com", now + 10)
+        .await
+        .unwrap();
+    let tok = secret::hash("t3");
+    store.add_device_token(&d3.id, &tok).await.unwrap();
+    assert!(store.delete_account(&a.id).await.unwrap());
+    assert!(!store.delete_account(&a.id).await.unwrap());
+    assert!(store.account(&a.id).await.unwrap().is_none());
+    assert!(store.identities(&a.id, "apple").await.unwrap().is_empty());
+    assert!(
+        store
+            .password_for("you@example.com")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(store.session_account("s3", now).await.unwrap().is_none());
+    assert!(store.take_magic_link("m3", now).await.unwrap().is_none());
+    assert!(store.device_for_token(&tok, now).await.unwrap().is_none());
+    for id in [&d1.id, &d2.id, &d3.id] {
+        assert!(store.device(id).await.unwrap().is_none());
+    }
+    assert_eq!(store.devices(&b.id).await.unwrap().len(), 1);
+    // The same person starts afresh.
+    let again = store
+        .account_for_identity("apple", "sub-1", "you@example.com", now)
+        .await
+        .unwrap();
+    assert_ne!(again.id, a.id);
 }
 
 #[tokio::test]

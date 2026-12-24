@@ -20,7 +20,7 @@ use iroh_base::{PublicKey, Signature};
 use tokio::sync::mpsc;
 
 use crate::{
-    App, billing, now,
+    App, auth, billing, now,
     presence::Reach,
     secret,
     store::{Device, StoreError},
@@ -430,6 +430,72 @@ pub async fn logout(State(app): State<App>, headers: HeaderMap) -> ApiResult<Sta
     let d = device_from(&app, &headers).await?;
     revoke(&app, &d.account_id, &d.id).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Sign in with Apple, if this server offers it and the account uses it.
+pub(crate) async fn apple_of<'a>(
+    app: &'a App,
+    account_id: &str,
+) -> Result<Option<&'a auth::Oidc>, StoreError> {
+    let Some(apple) = app.oidc.iter().find(|p| p.id == "apple") else {
+        return Ok(None);
+    };
+    let linked = !app.store.identities(account_id, "apple").await?.is_empty();
+    Ok(linked.then_some(apple))
+}
+
+/// Whether `grant` is for an Apple Account that signs in to this account.
+pub(crate) async fn is_own_grant(
+    app: &App,
+    account_id: &str,
+    grant: &auth::Grant,
+) -> Result<bool, StoreError> {
+    let own = app.store.identities(account_id, "apple").await?;
+    Ok(own.contains(&grant.subject))
+}
+
+/// Deletes an account with all it has on this server, cuts its devices off,
+/// and then ends Hopdir's access to the Apple Account with `grant`
+/// (ADR 0096). Returns whether Apple still lists Hopdir. Apple being out of
+/// reach does not keep the account.
+pub(crate) async fn delete_account(
+    app: &App,
+    account_id: &str,
+    grant: Option<auth::Grant>,
+) -> ApiResult<bool> {
+    let apple = apple_of(app, account_id).await?;
+    let phones: Vec<String> = app
+        .store
+        .devices(account_id)
+        .await?
+        .into_iter()
+        .filter(Device::is_gateway)
+        .map(|d| d.id)
+        .collect();
+    if !app.store.delete_account(account_id).await? {
+        return Err(Fail::new(StatusCode::NOT_FOUND, "no such account"));
+    }
+    tracing::info!(account = account_id, "account deleted");
+    app.presence.revoke_account(account_id);
+    if let Some(g) = &app.gateway {
+        for id in &phones {
+            g.forget(id).await;
+        }
+    }
+    let Some(apple) = apple else {
+        return Ok(false);
+    };
+    let Some(grant) = grant else {
+        return Ok(true);
+    };
+    let mut r = apple.revoke(&app.http, &grant).await;
+    if r.is_err() {
+        r = apple.revoke(&app.http, &grant).await;
+    }
+    if let Err(e) = &r {
+        tracing::warn!(error = %e, "Apple did not revoke a deleted account's access");
+    }
+    Ok(r.is_err())
 }
 
 /// `GET /v1/events`: the event WebSocket.

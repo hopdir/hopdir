@@ -101,6 +101,9 @@ pub struct Pending {
     pub nonce: String,
     /// Page to go back to (a local path).
     pub return_to: String,
+    /// The account to delete when the user comes back (ADR 0096), instead of
+    /// signing in.
+    pub delete: Option<String>,
     created: Instant,
 }
 
@@ -113,11 +116,21 @@ const STATE_TTL: Duration = Duration::from_secs(600);
 impl States {
     /// Starts a flow: returns `(state, pending)`.
     pub fn begin(&self, provider: &str, return_to: &str) -> (String, Pending) {
+        self.start(provider, return_to, None)
+    }
+
+    /// Starts a flow that ends with deleting `account_id` (ADR 0096).
+    pub fn begin_delete(&self, provider: &str, account_id: &str) -> (String, Pending) {
+        self.start(provider, "/", Some(account_id.to_owned()))
+    }
+
+    fn start(&self, provider: &str, return_to: &str, delete: Option<String>) -> (String, Pending) {
         let p = Pending {
             provider: provider.to_owned(),
             verifier: secret::token(""),
             nonce: secret::token(""),
             return_to: return_to.to_owned(),
+            delete,
             created: Instant::now(),
         };
         let state = secret::token("");
@@ -155,6 +168,26 @@ pub struct Identity {
     pub email: String,
 }
 
+/// What a provider let us do for a user, to be handed back with
+/// [`Oidc::revoke`]. Never stored (ADR 0096).
+pub struct Grant {
+    /// Stable user id at the provider.
+    pub subject: String,
+    client_id: String,
+    token: String,
+    /// `refresh_token` or `access_token`.
+    kind: &'static str,
+}
+
+impl std::fmt::Debug for Grant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Grant")
+            .field("client_id", &self.client_id)
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
+}
+
 // ---- OpenID Connect ---------------------------------------------------------
 
 #[derive(Clone, Debug, Deserialize)]
@@ -163,12 +196,16 @@ struct Discovery {
     authorization_endpoint: String,
     token_endpoint: String,
     jwks_uri: String,
+    #[serde(default)]
+    revocation_endpoint: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct TokenResponse {
     #[serde(default)]
     access_token: Option<String>,
+    #[serde(default)]
+    refresh_token: Option<String>,
     #[serde(default)]
     id_token: Option<String>,
     #[serde(default)]
@@ -279,7 +316,8 @@ impl Oidc {
             .await
     }
 
-    fn client_secret(&self) -> Result<String, AuthError> {
+    /// The secret for `client_id`: one of the app ids, or the web pages' own.
+    fn client_secret(&self, client_id: &str) -> Result<String, AuthError> {
         match &self.secret {
             ClientSecret::Fixed(s) => Ok(s.clone()),
             ClientSecret::Apple {
@@ -307,7 +345,7 @@ impl Oidc {
                         iat: now,
                         exp: now + 300,
                         aud: "https://appleid.apple.com",
-                        sub: &self.client_id,
+                        sub: client_id,
                     },
                     &key,
                 )
@@ -352,25 +390,17 @@ impl Oidc {
         code: &str,
         p: &Pending,
     ) -> Result<Identity, AuthError> {
-        let d = self.discovery(http).await?;
-        let secret = self.client_secret()?;
-        let t: TokenResponse = http
-            .post(&d.token_endpoint)
-            .form(&[
-                ("grant_type", "authorization_code"),
-                ("code", code),
-                ("redirect_uri", redirect_uri),
-                ("client_id", &self.client_id),
-                ("client_secret", &secret),
-                ("code_verifier", &p.verifier),
-            ])
-            .send()
-            .await?
-            .json()
+        let (id_token, _) = self
+            .exchange(
+                http,
+                &self.client_id,
+                code,
+                &[
+                    ("redirect_uri", redirect_uri),
+                    ("code_verifier", &p.verifier),
+                ],
+            )
             .await?;
-        let id_token = t
-            .id_token
-            .ok_or_else(|| AuthError::Refused(t.error.unwrap_or_else(|| "no ID token".into())))?;
         self.check_id_token(
             http,
             &id_token,
@@ -378,6 +408,115 @@ impl Oidc {
             &p.nonce,
         )
         .await
+    }
+
+    /// Exchanges an authorization code for an ID token and, if the provider
+    /// gives one, a token to revoke later: `(token, kind)`.
+    async fn exchange(
+        &self,
+        http: &reqwest::Client,
+        client_id: &str,
+        code: &str,
+        more: &[(&str, &str)],
+    ) -> Result<(String, Option<(String, &'static str)>), AuthError> {
+        let d = self.discovery(http).await?;
+        let secret = self.client_secret(client_id)?;
+        let mut form = vec![
+            ("grant_type", "authorization_code"),
+            ("code", code),
+            ("client_id", client_id),
+            ("client_secret", &secret),
+        ];
+        form.extend_from_slice(more);
+        let t: TokenResponse = http
+            .post(&d.token_endpoint)
+            .form(&form)
+            .send()
+            .await?
+            .json()
+            .await?;
+        let id_token = t
+            .id_token
+            .ok_or_else(|| AuthError::Refused(t.error.unwrap_or_else(|| "no ID token".into())))?;
+        let token = t
+            .refresh_token
+            .map(|t| (t, "refresh_token"))
+            .or(t.access_token.map(|t| (t, "access_token")));
+        Ok((id_token, token))
+    }
+
+    /// Exchanges the code of a flow that ends with deleting an account
+    /// (ADR 0096): who came back, and what to revoke.
+    pub async fn finish_grant(
+        &self,
+        http: &reqwest::Client,
+        redirect_uri: &str,
+        code: &str,
+        p: &Pending,
+    ) -> Result<Grant, AuthError> {
+        let more = [
+            ("redirect_uri", redirect_uri),
+            ("code_verifier", &p.verifier),
+        ];
+        self.grant(http, &self.client_id, code, &more, Some(&p.nonce))
+            .await
+    }
+
+    /// Exchanges an authorization code that an app got from Apple's own
+    /// sheet (ADR 0096). Such a code has no redirect URI and belongs to one
+    /// of the configured app ids.
+    pub async fn app_grant(&self, http: &reqwest::Client, code: &str) -> Result<Grant, AuthError> {
+        let mut failed = AuthError::Refused("this server accepts no app tokens".into());
+        for id in &self.app_ids {
+            match self.grant(http, id, code, &[], None).await {
+                Ok(g) => return Ok(g),
+                Err(e) => failed = e,
+            }
+        }
+        Err(failed)
+    }
+
+    async fn grant(
+        &self,
+        http: &reqwest::Client,
+        client_id: &str,
+        code: &str,
+        more: &[(&str, &str)],
+        nonce: Option<&str>,
+    ) -> Result<Grant, AuthError> {
+        let (id_token, token) = self.exchange(http, client_id, code, more).await?;
+        let claims = self
+            .check_claims(http, &id_token, &[client_id.to_owned()], nonce)
+            .await?;
+        let (token, kind) =
+            token.ok_or_else(|| AuthError::Refused("the provider gave no token".into()))?;
+        Ok(Grant {
+            subject: claims.sub,
+            client_id: client_id.to_owned(),
+            token,
+            kind,
+        })
+    }
+
+    /// Ends the access the user gave (RFC 7009, Apple's `/auth/revoke`).
+    pub async fn revoke(&self, http: &reqwest::Client, g: &Grant) -> Result<(), AuthError> {
+        let d = self.discovery(http).await?;
+        let url = d
+            .revocation_endpoint
+            .clone()
+            .unwrap_or_else(|| format!("{}/auth/revoke", self.issuer));
+        let secret = self.client_secret(&g.client_id)?;
+        http.post(url)
+            .form(&[
+                ("client_id", g.client_id.as_str()),
+                ("client_secret", &secret),
+                ("token", &g.token),
+                ("token_type_hint", g.kind),
+            ])
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
     }
 
     /// Checks an identity token that an app got from the provider itself
@@ -407,6 +546,35 @@ impl Oidc {
         audiences: &[String],
         nonce: &str,
     ) -> Result<Identity, AuthError> {
+        let claims = self
+            .check_claims(http, id_token, audiences, Some(nonce))
+            .await?;
+        let verified = match &claims.email_verified {
+            Some(serde_json::Value::Bool(b)) => *b,
+            Some(serde_json::Value::String(s)) => s == "true",
+            _ => false,
+        };
+        match claims.email {
+            Some(email) if verified => Ok(Identity {
+                provider: self.id.clone(),
+                subject: claims.sub,
+                email,
+            }),
+            _ => Err(AuthError::Refused(
+                "the provider gave no verified e-mail address".into(),
+            )),
+        }
+    }
+
+    /// Checks an ID token's signature, issuer, audience, expiry and, if
+    /// given, nonce.
+    async fn check_claims(
+        &self,
+        http: &reqwest::Client,
+        id_token: &str,
+        audiences: &[String],
+        nonce: Option<&str>,
+    ) -> Result<IdClaims, AuthError> {
         let d = self.discovery(http).await?;
         let header =
             jsonwebtoken::decode_header(id_token).map_err(|e| AuthError::Refused(e.to_string()))?;
@@ -439,28 +607,15 @@ impl Oidc {
         let claims = jsonwebtoken::decode::<IdClaims>(id_token, &key, &v)
             .map_err(|e| AuthError::Refused(format!("ID token: {e}")))?
             .claims;
-        if claims
-            .nonce
-            .as_deref()
-            .is_none_or(|n| !secret::equal(n, nonce))
+        if let Some(want) = nonce
+            && claims
+                .nonce
+                .as_deref()
+                .is_none_or(|n| !secret::equal(n, want))
         {
             return Err(AuthError::Refused("nonce mismatch".into()));
         }
-        let verified = match &claims.email_verified {
-            Some(serde_json::Value::Bool(b)) => *b,
-            Some(serde_json::Value::String(s)) => s == "true",
-            _ => false,
-        };
-        match claims.email {
-            Some(email) if verified => Ok(Identity {
-                provider: self.id.clone(),
-                subject: claims.sub,
-                email,
-            }),
-            _ => Err(AuthError::Refused(
-                "the provider gave no verified e-mail address".into(),
-            )),
-        }
+        Ok(claims)
     }
 }
 

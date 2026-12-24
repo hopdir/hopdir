@@ -23,6 +23,10 @@
 //!   home network instead of through the server (ADR 0077) and, for the key
 //!   the app connects with (hex), from anywhere (ADR 0095). Gateways only.
 //! - `POST /v1/logout` → 204: signs the phone out (revokes its gateway)
+//! - `GET /v1/app/account` → [`AccountInfo`] and
+//!   `POST /v1/app/account/delete` [`AccountDelete`] → [`AccountDeleted`]:
+//!   deletes the whole account (ADR 0096). Gateways only; 404 from older
+//!   servers.
 //!
 //! The calls that change files answer 403 when the computer lets this phone
 //! only read (ADR 0076).
@@ -88,6 +92,33 @@ pub struct LoginApple {
     pub poll_token: String,
     /// The identity token (a JWT) from Apple, made with [`LoginStarted::nonce`].
     pub identity_token: String,
+}
+
+/// What deleting the account needs (`GET /v1/app/account`, ADR 0096).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountInfo {
+    /// The account's e-mail address.
+    pub account: String,
+    /// It signs in with Apple: Apple should be asked to forget it too.
+    pub apple: bool,
+}
+
+/// Deletes the account (`POST /v1/app/account/delete`, ADR 0096).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountDelete {
+    /// A fresh authorization code from Apple's own sheet, to end Hopdir's
+    /// access to the Apple Account. Without one the account is deleted all
+    /// the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apple_code: Option<String>,
+}
+
+/// The account is gone.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountDeleted {
+    /// Apple still lists Hopdir: the user can remove it in the Apple
+    /// Account's settings.
+    pub apple_left: bool,
 }
 
 /// Asks whether the code was approved.

@@ -350,6 +350,32 @@ impl Store {
         Ok(account)
     }
 
+    /// The account's user ids at an external sign-in provider.
+    pub async fn identities(&self, account_id: &str, provider: &str) -> Result<Vec<String>> {
+        let rows: Vec<(String,)> = on_pool!(self, p => sqlx::query_as(
+            "SELECT provider_user_id FROM identities WHERE account_id = $1 AND provider = $2")
+            .bind(account_id).bind(provider).fetch_all(p).await?);
+        Ok(rows.into_iter().map(|(id,)| id).collect())
+    }
+
+    /// Deletes an account and everything that belongs to it (ADR 0096): its
+    /// identities, password, devices and their tokens, sign-ins and browser
+    /// sessions go with its row, and so do unused sign-in links to its
+    /// address. Returns false if there is no such account.
+    pub async fn delete_account(&self, id: &str) -> Result<bool> {
+        let n = on_pool!(self, p => {
+            let mut tx = p.begin().await?;
+            sqlx::query(
+                "DELETE FROM magic_links WHERE email = (SELECT email FROM accounts WHERE id = $1)")
+                .bind(id).execute(&mut *tx).await?;
+            let n = sqlx::query("DELETE FROM accounts WHERE id = $1")
+                .bind(id).execute(&mut *tx).await?.rows_affected();
+            tx.commit().await?;
+            n
+        });
+        Ok(n == 1)
+    }
+
     /// Sets the local password (an Argon2 PHC string) of an account.
     pub async fn set_password(&self, account_id: &str, hash: &str) -> Result<()> {
         on_pool!(self, p => sqlx::query(

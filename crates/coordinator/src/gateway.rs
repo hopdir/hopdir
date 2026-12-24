@@ -395,12 +395,16 @@ async fn gateway_for(app: &App, headers: &HeaderMap) -> ApiResult<(Arc<Daemon>, 
 async fn phone_from(app: &App, headers: &HeaderMap) -> ApiResult<crate::store::Device> {
     let device = api::paid_device_from(app, headers).await?;
     if !device.is_gateway() {
-        return Err(Fail::new(
-            StatusCode::FORBIDDEN,
-            "this token does not belong to a phone",
-        ));
+        return Err(not_a_phone());
     }
     Ok(device)
+}
+
+fn not_a_phone() -> Fail {
+    Fail::new(
+        StatusCode::FORBIDDEN,
+        "this token does not belong to a phone",
+    )
 }
 
 /// `POST /v1/app/login/start`.
@@ -559,6 +563,60 @@ pub async fn login_poll(
         g.drop_pending(&hash);
     }
     Ok(Json(r))
+}
+
+/// The calling phone, also when its account's trial or subscription has
+/// ended: deleting the account must stay possible.
+async fn any_phone_from(app: &App, headers: &HeaderMap) -> ApiResult<crate::store::Device> {
+    gateways(app)?;
+    let device = api::device_from(app, headers).await?;
+    if !device.is_gateway() {
+        return Err(not_a_phone());
+    }
+    Ok(device)
+}
+
+/// `GET /v1/app/account` (ADR 0096).
+pub async fn account(
+    State(app): State<App>,
+    headers: HeaderMap,
+) -> ApiResult<Json<app::AccountInfo>> {
+    let device = any_phone_from(&app, &headers).await?;
+    let account = app.store.account(&device.account_id).await?;
+    Ok(Json(app::AccountInfo {
+        account: account.map(|a| a.email).unwrap_or_default(),
+        apple: api::apple_of(&app, &device.account_id).await?.is_some(),
+    }))
+}
+
+/// `POST /v1/app/account/delete` (ADR 0096). A code from Apple is checked
+/// before anything is deleted, so the user can try again or go on without.
+pub async fn account_delete(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(req): Json<app::AccountDelete>,
+) -> ApiResult<Json<app::AccountDeleted>> {
+    let device = any_phone_from(&app, &headers).await?;
+    let id = &device.account_id;
+    let grant = match (req.apple_code, api::apple_of(&app, id).await?) {
+        (Some(code), Some(apple)) => {
+            let grant = apple.app_grant(&app.http, &code).await.map_err(|e| {
+                tracing::warn!(error = %e, "Apple's code for deleting an account refused");
+                // Not 401: that would tell the app that it is signed out.
+                Fail::new(StatusCode::BAD_GATEWAY, e.to_string())
+            })?;
+            if !api::is_own_grant(&app, id, &grant).await? {
+                return Err(Fail::new(
+                    StatusCode::CONFLICT,
+                    "this is not the Apple Account that signs in to Hopdir",
+                ));
+            }
+            Some(grant)
+        }
+        _ => None,
+    };
+    let apple_left = api::delete_account(&app, id, grant).await?;
+    Ok(Json(app::AccountDeleted { apple_left }))
 }
 
 /// `GET /v1/app/devices`: online devices only (README §2 rule 2).

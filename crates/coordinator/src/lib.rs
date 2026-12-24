@@ -220,6 +220,8 @@ impl App {
             .route("/v1/app/login/start", post(gateway::login_start))
             .route("/v1/app/login/poll", post(gateway::login_poll))
             .route("/v1/app/login/apple", post(gateway::login_apple))
+            .route("/v1/app/account", get(gateway::account))
+            .route("/v1/app/account/delete", post(gateway::account_delete))
             .route("/v1/app/devices", get(gateway::devices))
             .route("/v1/app/list", get(gateway::list))
             .route("/v1/app/file", get(gateway::file).head(gateway::file))
@@ -261,6 +263,10 @@ impl App {
             .route("/devices", get(web::devices_page))
             .route("/devices/{id}/revoke", post(web::devices_revoke))
             .route("/signout", post(web::signout))
+            .route(
+                "/account/delete",
+                get(web::delete_page).post(web::delete_post),
+            )
             .layer(axum::extract::DefaultBodyLimit::max(64 * 1024))
             .with_state(self.clone())
     }

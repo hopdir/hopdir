@@ -361,6 +361,31 @@ async fn run(db: &str) {
         .unwrap();
     assert_eq!(r.status(), 204);
     assert_eq!(next(&mut lw).await, Some(ServerEvent::Revoked));
+
+    // Deleting the account on its page signs a connected device out at once.
+    let laptop = sign_in(&c, &b, "laptop").await;
+    let mut lw = events(&c, &laptop).await;
+    until(&mut lw, |l| online(l, &laptop.id)).await;
+    let page = b
+        .get(format!("{}/account/delete", base(&c)))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let csrf = page.split("name=csrf value='").nth(1).unwrap();
+    let csrf = csrf.split('\'').next().unwrap();
+    let r = b
+        .post(format!("{}/account/delete", base(&c)))
+        .form(&[("csrf", csrf), ("how", "plain")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(next(&mut lw).await, Some(ServerEvent::Revoked));
+    let gone = c.app().store.account_by_email(EMAIL).await.unwrap();
+    assert!(gone.is_none());
     c.shutdown().await;
 }
 

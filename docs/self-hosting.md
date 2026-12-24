@@ -61,6 +61,7 @@ It prints a code and a link. Open the link in any browser, sign in and approve. 
 
 - `https://hopdir.example.com/devices` lists your devices. **Remove** cuts a device off at once, and it signs itself out.
 - `hopdir logout` signs a device out and removes it from the account.
+- `https://hopdir.example.com/account/delete`, or **Settings › Delete account** in the phone app, deletes the account with its devices and signs them all out. Files on the computers stay. Your database backups still hold the account until you replace them.
 - All devices of one account must use the same server. To move, `hopdir logout`, then `hopdir login --server …` again.
 
 ## Phones
@@ -100,7 +101,7 @@ client_secret = "env:HOPDIR_GOOGLE_SECRET"
 
 The apps' Google button opens the browser straight at Google on every system, so no iOS or Android client is needed.
 
-For Apple, in the Apple Developer portal: create a Services ID (its `client_id`) with Sign in with Apple, your domain and the return URL above; and a key for Sign in with Apple (`key_id`, the `.p8` file). The apps also have an Apple button (ADR 0064): the desktop app and Android open the browser straight at Apple; the iPhone app uses Apple's own sheet and sends its token to `POST /v1/app/login/apple`. `app_ids` lists the app bundle ids whose tokens the server accepts (default `["com.hopdir.app"]`, the official app).
+For Apple, in the Apple Developer portal: create a Services ID (its `client_id`) with Sign in with Apple, your domain and the return URL above; and a key for Sign in with Apple (`key_id`, the `.p8` file). The apps also have an Apple button (ADR 0064): the desktop app and Android open the browser straight at Apple; the iPhone app uses Apple's own sheet and sends its token to `POST /v1/app/login/apple`. `app_ids` lists the app bundle ids whose tokens the server accepts (default `["com.hopdir.app"]`, the official app). When an account that uses Apple is deleted, Apple asks the user to confirm and the server revokes its access there; it stores no Apple tokens. For the iPhone app this needs a key of the team that owns the app, so on your own server its users see how to remove Hopdir in their Apple Account instead.
 
 `docker compose exec hopdir-server hopdir-server check` validates the file and the database without starting anything.
 
