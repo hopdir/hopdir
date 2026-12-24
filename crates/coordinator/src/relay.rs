@@ -93,6 +93,11 @@ impl Relay {
                 cfg.quic = Some(quic);
             }
         }
+        if let Some(q) = &c.quic {
+            let mut quic = rs::QuicConfig::new(q.bind);
+            quic.server_config = Some(load_tls(&q.files)?);
+            cfg.quic = Some(quic);
+        }
         cfg.relay = Some(relay);
         let server = rs::Server::spawn(cfg).await.map_err(|e| e.to_string())?;
         tracing::info!(http = ?server.http_addr(), https = ?server.https_addr(), quic = ?server.quic_addr(), "relay started");
@@ -102,6 +107,11 @@ impl Relay {
     /// The plain-HTTP address (relay traffic when no TLS is configured).
     pub fn http_addr(&self) -> Option<SocketAddr> {
         self.server.http_addr()
+    }
+
+    /// The UDP address of QUIC address discovery, if it runs.
+    pub fn quic_addr(&self) -> Option<SocketAddr> {
+        self.server.quic_addr()
     }
 
     /// Stops the relay.

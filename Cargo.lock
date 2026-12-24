@@ -2022,6 +2022,7 @@ dependencies = [
  "hopdir-core",
  "hopdir-proto",
  "http",
+ "iroh",
  "iroh-base",
  "iroh-relay",
  "jsonwebtoken",

@@ -181,6 +181,10 @@ pub struct RelayConfig {
     /// discovery on UDP `quic_bind`.
     #[serde(default)]
     pub tls: Option<RelayTls>,
+    /// QUIC address discovery with its own certificate, for a relay that
+    /// serves plain HTTP behind a TLS proxy (ADR 0094).
+    #[serde(default)]
+    pub quic: Option<RelayQuic>,
     /// Let only devices registered here use the relay (default on).
     #[serde(default = "yes")]
     pub registered_devices_only: bool,
@@ -193,6 +197,7 @@ impl Default for RelayConfig {
             url: None,
             http_bind: default_relay_bind(),
             tls: None,
+            quic: None,
             registered_devices_only: true,
         }
     }
@@ -215,6 +220,19 @@ pub struct RelayTls {
     /// UDP address for QUIC address discovery (normally port 7842).
     #[serde(default)]
     pub quic_bind: Option<SocketAddr>,
+    /// Certificate chain and key, PEM.
+    #[serde(flatten)]
+    pub files: TlsFiles,
+}
+
+/// QUIC address discovery: devices learn their public address from it, which
+/// they need to connect directly through routers. A proxy cannot forward it,
+/// so the server needs the certificate of the host in `relay.url` itself.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RelayQuic {
+    /// UDP address. Devices always ask port 7842.
+    pub bind: SocketAddr,
     /// Certificate chain and key, PEM.
     #[serde(flatten)]
     pub files: TlsFiles,
@@ -399,6 +417,23 @@ impl Config {
                 "gateway udp_ports must be [first, last] with 0 < first <= last".into(),
             ));
         }
+        if self.relay.quic.is_some() {
+            if !self.relay.enabled {
+                return Err(ConfigError::Invalid(
+                    "[relay.quic] needs [relay] enabled = true".into(),
+                ));
+            }
+            if self
+                .relay
+                .tls
+                .as_ref()
+                .is_some_and(|t| t.quic_bind.is_some())
+            {
+                return Err(ConfigError::Invalid(
+                    "set either [relay.quic] or quic_bind in [relay.tls], not both".into(),
+                ));
+            }
+        }
         // Behind one proxy the relay shares the public hostname (its paths,
         // /relay, /ping and /generate_204, do not clash with the API's).
         if self.relay.enabled && self.relay.url.is_none() {
@@ -478,6 +513,45 @@ mod tests {
         )
         .unwrap();
         assert_eq!(c.relay.url.as_deref(), Some("https://h.example"));
+    }
+
+    #[test]
+    fn relay_quic() {
+        let base = "public_url = \"https://x\"\n[sign_in]\nlocal = true\n[relay]\n";
+        let quic = "[relay.quic]\nbind = \"0.0.0.0:7842\"\ncert = \"c.pem\"\nkey = \"k.pem\"\n";
+        let tls = "[relay.tls]\nhttps_bind = \"0.0.0.0:443\"\ncert = \"c.pem\"\nkey = \"k.pem\"\n";
+
+        let c = Config::parse(&format!("{base}enabled = true")).unwrap();
+        assert!(c.relay.quic.is_none());
+        let c = Config::parse(&format!("{base}enabled = true\n{quic}")).unwrap();
+        let q = c.relay.quic.unwrap();
+        assert_eq!(q.bind.port(), 7842);
+        assert_eq!(q.files.cert, PathBuf::from("c.pem"));
+        assert_eq!(q.files.key, PathBuf::from("k.pem"));
+        assert!(c.relay.tls.is_none());
+
+        // With [relay.tls]: its own quic_bind still works, either one alone.
+        let c = Config::parse(&format!(
+            "{base}enabled = true\n{tls}quic_bind = \"0.0.0.0:7842\""
+        ))
+        .unwrap();
+        assert!(c.relay.tls.unwrap().quic_bind.is_some());
+        Config::parse(&format!("{base}enabled = true\n{tls}{quic}")).unwrap();
+
+        for (bad, why) in [
+            (format!("{base}enabled = false\n{quic}"), "enabled = true"),
+            (
+                format!("{base}enabled = true\n{tls}quic_bind = \"0.0.0.0:7842\"\n{quic}"),
+                "not both",
+            ),
+            (
+                format!("{base}enabled = true\n[relay.quic]\nbind = \"0.0.0.0:7842\""),
+                "cert",
+            ),
+        ] {
+            let e = Config::parse(&bad).unwrap_err().to_string();
+            assert!(e.contains(why), "{e}");
+        }
     }
 
     #[test]

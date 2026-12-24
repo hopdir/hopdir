@@ -116,6 +116,23 @@ Internet ──443──▶ Caddy ──┬─ /relay, /ping, /generate_204 ─�
 
 The relay uses the same hostname, so `relay.url` defaults to `public_url`. To run the relay elsewhere, set `[relay] url` (and `enabled = false` here if it is a separate relay). By default only devices signed in to this server may use the relay.
 
+### More direct connections: QUIC address discovery
+
+Two devices behind different routers can connect directly only if they know their public addresses. They learn them from the relay host over UDP port 7842 (QUIC address discovery, ADR 0094). A device whose router opens a port by itself (UPnP, NAT-PMP, PCP) or that has public IPv6 does not need it; the others then go through the relay. It is off by default, because a web proxy cannot forward it and the server needs a certificate of its own:
+
+```toml
+[relay.quic]
+bind = "0.0.0.0:7842"
+cert = "/certs/fullchain.pem"   # valid for the hostname in relay.url
+key = "/certs/privkey.pem"
+```
+
+- The certificate must be one devices trust, e.g. from Let's Encrypt, for the relay's hostname. The server user must be able to read both files.
+- Open UDP 7842 in the firewall (with Docker, also publish `7842:7842/udp`). Devices always ask this port.
+- The files are read at start: restart `hopdir-server` when the certificate is renewed. If they are missing or invalid, the server does not start.
+- `[relay.tls]` (the relay serving HTTPS itself, without a proxy) has its own `quic_bind`; set only one of the two.
+- The log line `relay started … quic=Some(…)` shows that it runs.
+
 ## The hosted service (api.hopdir.com)
 
 The same image runs the hosted service on the OVH VPS, with these differences:
@@ -128,4 +145,5 @@ The same image runs the hosted service on the OVH VPS, with these differences:
 - Sign-in through Google (OIDC), GitHub, Apple and e-mail, with `local = false`. Until those are registered, built-in accounts (`local = true`). Apple is set up: Services ID `com.hopdir.signin` (primary App ID `com.hopdir.app`, domain `api.hopdir.com`), key "Hopdir Sign in with Apple" (`2YP659YZGW`) at `/var/projects/hopdir/apple-signin.p8`.
 - It runs without Docker: the VPS also hosts other sites behind nginx. `hopdir-server` is built on a Mac with `cargo zigbuild --release -p hopdir-coordinator --bin hopdir-server --target x86_64-unknown-linux-gnu.2.31` (the VPS has glibc 2.33) and copied to `/var/projects/hopdir`, with its config and `data/`. The systemd unit `hopdir-server` runs it, listening on `127.0.0.1` only.
 - nginx (site `hopdir`) proxies `api.hopdir.com` to `:8080` and `relay.hopdir.com` to `:3340`, with a certbot certificate for both names. `api.hopdir.com` is proxied by Cloudflare (SSL mode Full (strict); nginx takes the visitor's address from `CF-Connecting-IP`); `relay.hopdir.com` is DNS only.
+- `[relay.quic]` on `0.0.0.0:7842`, allowed in ufw: `sudo ufw allow 7842/udp`. systemd hands the certbot certificate to the service, so `/etc/letsencrypt` stays readable by root only: the drop-in `hopdir-server.service.d/relay-cert.conf` has `LoadCredential=relay-cert.pem:…/fullchain.pem` and `LoadCredential=relay-key.pem:…/privkey.pem`, and the config names them under `/run/credentials/hopdir-server.service/`. The daily timer `hopdir-relay-cert.timer` compares the running service's copy with certbot's and restarts `hopdir-server` only when they differ.
 - To update: build as above, copy the binary over `/var/projects/hopdir/hopdir-server`, then `sudo systemctl restart hopdir-server`.

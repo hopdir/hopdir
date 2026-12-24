@@ -25,6 +25,16 @@ http_bind = "0.0.0.0:3340"
 # Only devices signed in to this server may use it.
 registered_devices_only = true
 
+# QUIC address discovery (ADR 0094): devices learn their public address from
+# it, so more of them connect directly instead of through the relay. It cannot
+# go through the proxy: open UDP 7842 (the port devices ask) in the firewall
+# and give the server a certificate for the relay's hostname. It is read at
+# start: restart the server when the certificate is renewed.
+# [relay.quic]
+# bind = "0.0.0.0:7842"
+# cert = "/certs/fullchain.pem"
+# key = "/certs/privkey.pem"
+
 [gateway]
 # The phone gateway (ADR 0035): the Hopdir phone app reaches your computers
 # through this server. Files the phone opens pass through the server, which
