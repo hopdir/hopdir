@@ -600,3 +600,35 @@ async fn installations_are_counted_and_spam_is_not() {
     assert_eq!(r.status(), 404);
     c.shutdown().await;
 }
+
+/// The browser tab's icon: every one the page names is served, and the page's
+/// own policy lets the browser load it.
+#[tokio::test]
+async fn the_pages_have_an_icon() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = server(&format!("sqlite://{}", dir.path().join("c.db").display())).await;
+    let http = reqwest::Client::new();
+    let page = http
+        .get(format!("{}/signin", base(&c)))
+        .send()
+        .await
+        .unwrap();
+    let policy = page.headers()["content-security-policy"].to_str().unwrap();
+    assert!(policy.contains("img-src 'self'"), "{policy}");
+    let html = page.text().await.unwrap();
+    for (path, kind) in [
+        ("/favicon.ico", "image/x-icon"),
+        ("/favicon.svg", "image/svg+xml"),
+        ("/apple-touch-icon.png", "image/png"),
+    ] {
+        assert!(html.contains(&format!("href='{path}'")), "{path}");
+        let r = http
+            .get(format!("{}{path}", base(&c)))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "{path}");
+        assert_eq!(r.headers()["content-type"], kind);
+        assert!(!r.bytes().await.unwrap().is_empty());
+    }
+}

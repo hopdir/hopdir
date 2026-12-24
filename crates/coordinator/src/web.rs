@@ -55,6 +55,11 @@ fn esc(s: &str) -> String {
 /// The pages' styles, after hopdir.com's.
 const CSS: &str = include_str!("web.css");
 
+/// The icons a browser asks for, the same files as on hopdir.com.
+const FAVICON_ICO: &[u8] = include_bytes!("icons/favicon.ico");
+const FAVICON_SVG: &[u8] = include_bytes!("icons/favicon.svg");
+const TOUCH_ICON: &[u8] = include_bytes!("icons/apple-touch-icon.png");
+
 /// The logo, as on hopdir.com.
 const LOGO: &str = "<svg viewBox='0 0 32 32' aria-hidden=true>\
     <defs><linearGradient id=g x1=0 y1=0 x2=1 y2=0><stop offset=0 stop-color='#7c5cff'/>\
@@ -85,6 +90,9 @@ fn page(title: &str, body: &str) -> Response {
         "<!doctype html><html lang=en><head><meta charset=utf-8>\
          <meta name=viewport content='width=device-width,initial-scale=1'>\
          <meta name=theme-color content='#0b0d12'>\
+         <link rel=icon href='/favicon.ico' sizes=48x48>\
+         <link rel=icon href='/favicon.svg' type='image/svg+xml'>\
+         <link rel=apple-touch-icon href='/apple-touch-icon.png'>\
          <title>{t} · Hopdir</title><style>{CSS}</style></head>\
          <body><a class=brand href='/'>{LOGO}hopdir</a><main><h1>{t}</h1>{body}</main></body></html>",
         t = esc(title)
@@ -92,11 +100,37 @@ fn page(title: &str, body: &str) -> Response {
     let mut r = Html(html).into_response();
     r.headers_mut().insert(
         "content-security-policy",
-        HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https:; frame-ancestors 'none'"),
+        HeaderValue::from_static("default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; form-action 'self' https:; frame-ancestors 'none'"),
     );
     r.headers_mut()
         .insert("referrer-policy", HeaderValue::from_static("no-referrer"));
     r
+}
+
+fn icon(kind: &'static str, bytes: &'static [u8]) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, kind),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
+/// `GET /favicon.ico`.
+pub async fn favicon_ico() -> Response {
+    icon("image/x-icon", FAVICON_ICO)
+}
+
+/// `GET /favicon.svg`.
+pub async fn favicon_svg() -> Response {
+    icon("image/svg+xml", FAVICON_SVG)
+}
+
+/// `GET /apple-touch-icon.png`.
+pub async fn touch_icon() -> Response {
+    icon("image/png", TOUCH_ICON)
 }
 
 fn error_page(status: StatusCode, msg: &str) -> Response {
