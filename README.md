@@ -79,7 +79,7 @@ hopdir mount                    # every device's shares in ~/Hopdir (a drive on 
 
 ## Counting installations
 
-Official releases send a random installation id, the system and the version to Hopdir's server once a day, so we know how many people use Hopdir. Nothing else is sent: no account, no names, no files, and the address is not kept. Turn it off with `hopdir stats off`, the switch in the app's Settings, or `HOPDIR_NO_STATS=1`. Builds from source never send it.
+Official releases, the iPhone and Apple TV apps included, send a random installation id, the system and the version to Hopdir's server once a day, so we know how many people use Hopdir. Nothing else is sent: no account, no names, no files, and the address is not kept. Turn it off with `hopdir stats off`, the switch in the app's Settings, or `HOPDIR_NO_STATS=1`. Builds from source never send it.
 
 ## Contributing
 

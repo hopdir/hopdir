@@ -91,6 +91,8 @@ impl Device {
 /// Installation counts (ADR 0085).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InstallStats {
+    /// Accounts on this server.
+    pub accounts: i64,
     /// Every id that ever sent a ping, made-up ones included.
     pub pinged: i64,
     /// Installations seen on at least two different days.
@@ -273,11 +275,15 @@ impl Store {
                 .0,
             )
         };
+        let accounts = on_pool!(self, p => sqlx::query_as::<_, (i64,)>(
+            "SELECT COUNT(*) FROM accounts").fetch_one(p).await?)
+        .0;
         let by_os = on_pool!(self, p => sqlx::query_as::<_, (String, i64)>(BY_OS)
             .fetch_all(p).await?);
         let versions = on_pool!(self, p => sqlx::query_as::<_, (String, i64)>(VERSIONS)
             .bind(since(30) * 86_400).fetch_all(p).await?);
         Ok(InstallStats {
+            accounts,
             pinged: one(PINGED, i64::MIN).await?,
             total: one(SINCE, i64::MIN).await?,
             new_7: one(SINCE, since(7) * 86_400).await?,

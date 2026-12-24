@@ -305,7 +305,7 @@ pub struct StatsPing {
     /// Random id made at the first start, 32 hex characters; unrelated to
     /// the device key and the account.
     pub install: String,
-    /// `windows`, `macos`, `linux` or `other`.
+    /// `windows`, `macos`, `linux`, `ios`, `tvos` or `other`.
     pub os: String,
     /// `x86_64`, `aarch64` or `other`.
     pub arch: String,

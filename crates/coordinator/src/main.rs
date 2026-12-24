@@ -41,7 +41,8 @@ enum Command {
     Run,
     /// Check the configuration and the database, then exit.
     Check,
-    /// Installation counts (ADR 0085), from `[stats] collect = true`.
+    /// The number of accounts, and the installation counts (ADR 0085) from
+    /// `[stats] collect = true`.
     Stats,
     /// Manage built-in accounts.
     User {
@@ -124,6 +125,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                 .install_stats(now())
                 .await
                 .map_err(|e| e.to_string())?;
+            println!("accounts: {}", s.accounts);
             println!(
                 "installations: {} ({} new in the last 7 days; seen on 2 or more days)",
                 s.total, s.new_7
