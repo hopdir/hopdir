@@ -64,6 +64,11 @@ const LOGO: &str = "<svg viewBox='0 0 32 32' aria-hidden=true>\
     <path d='M8.5 18.5C9.5 27 22.5 27 23.3 20.4' fill=none stroke='url(#g)' stroke-width=2.4 stroke-linecap=round />\
     <path d='M20.4 20.4L26.4 21L23.8 16.9Z' fill='#22d3ee' stroke='#22d3ee' stroke-width=.8 stroke-linejoin=round /></svg>";
 
+/// Apple's logo, as its sign-in button guidelines show it and as the apps draw
+/// it on their Apple button (ADR 0064).
+const APPLE_LOGO: &str = "<svg viewBox='0 0 170 170' aria-hidden=true>\
+    <path fill='currentColor' d='M150.37 130.25c-2.45 5.66-5.35 10.87-8.71 15.66-4.58 6.53-8.33 11.05-11.22 13.56-4.48 4.12-9.28 6.23-14.42 6.35-3.69 0-8.14-1.05-13.32-3.18-5.2-2.12-9.97-3.17-14.34-3.17-4.58 0-9.49 1.05-14.75 3.17-5.27 2.13-9.51 3.24-12.76 3.35-4.93.21-9.84-1.96-14.75-6.52-3.13-2.73-7.05-7.41-11.74-14.04-5.03-7.08-9.17-15.29-12.41-24.65-3.47-10.11-5.21-19.9-5.21-29.38 0-10.86 2.35-20.22 7.05-28.07 3.69-6.3 8.61-11.27 14.75-14.92s12.79-5.51 19.95-5.63c3.92 0 9.06 1.21 15.43 3.59 6.35 2.39 10.42 3.6 12.21 3.6 1.33 0 5.87-1.42 13.57-4.24 7.28-2.62 13.42-3.7 18.45-3.28 13.63 1.1 23.87 6.47 30.68 16.15-12.19 7.39-18.22 17.73-18.1 31 .11 10.34 3.86 18.94 11.23 25.77 3.34 3.17 7.07 5.62 11.22 7.36-.9 2.61-1.85 5.11-2.86 7.51zM119.11 7.24c0 8.1-2.96 15.67-8.86 22.67-7.12 8.32-15.73 13.13-25.07 12.37-.12-.97-.19-2-.19-3.07 0-7.78 3.39-16.1 9.4-22.9 3-3.44 6.82-6.31 11.45-8.6 4.62-2.26 8.99-3.51 13.1-3.72.12 1.08.17 2.16.17 3.24z'/></svg>";
+
 /// Google's "G", as its sign-in button guidelines ask for it: full colour on
 /// a white button (ADR 0097).
 const GOOGLE_LOGO: &str = "<svg viewBox='0 0 48 48' aria-hidden=true>\
@@ -234,15 +239,23 @@ pub struct ReturnTo {
 pub async fn signin_page(State(app): State<App>, Query(q): Query<ReturnTo>) -> Response {
     let rt = esc(&safe_return(q.return_to.as_deref()));
     let mut body = String::new();
-    for p in &app.oidc {
-        let (class, logo) = if p.id == "google" {
-            ("'btn google'", GOOGLE_LOGO)
-        } else {
-            ("btn", "")
+    // Apple's and Google's buttons first and in this order, looking and reading
+    // as in the apps.
+    let mut providers: Vec<_> = app.oidc.iter().collect();
+    providers.sort_by_key(|p| match p.id.as_str() {
+        "apple" => 0,
+        "google" => 1,
+        _ => 2,
+    });
+    for p in providers {
+        let (class, logo, verb) = match p.id.as_str() {
+            "apple" => ("'btn apple'", APPLE_LOGO, "Sign in"),
+            "google" => ("'btn google'", GOOGLE_LOGO, "Sign in"),
+            _ => ("btn", "", "Continue"),
         };
         let _ = write!(
             body,
-            "<a class={class} href='/auth/{id}/start?return_to={r}'>{logo}Continue with {l}</a>",
+            "<a class={class} href='/auth/{id}/start?return_to={r}'>{logo}{verb} with {l}</a>",
             id = esc(&p.id),
             l = esc(&p.label),
             r = urlencode(&safe_return(q.return_to.as_deref()))
@@ -254,6 +267,9 @@ pub async fn signin_page(State(app): State<App>, Query(q): Query<ReturnTo>) -> R
             "<a class=btn href='/auth/github/start?return_to={}'>Continue with GitHub</a>",
             urlencode(&safe_return(q.return_to.as_deref()))
         );
+    }
+    if !body.is_empty() && (app.mailer.is_some() || app.config.sign_in.local) {
+        body.push_str("<p class=or>or sign in with e-mail</p>");
     }
     if app.mailer.is_some() {
         let _ = write!(

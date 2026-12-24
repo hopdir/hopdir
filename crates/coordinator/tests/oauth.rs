@@ -151,6 +151,8 @@ async fn oidc_and_github_sign_in() {
         public_url = "http://127.0.0.1:{port}"
         listen = "127.0.0.1:{port}"
         database = 'sqlite://{db}'
+        [sign_in]
+        local = true
         [sign_in.github]
         client_id = "gh-client"
         client_secret = "gh-secret"
@@ -235,9 +237,11 @@ async fn oidc_and_github_sign_in() {
         assert_eq!(r.url().path(), "/signin", "{via}");
         let text = r.text().await.unwrap();
         assert!(
-            text.contains("href='/auth/google/start?") && text.contains("Continue with Google"),
+            text.contains("href='/auth/google/start?") && text.contains("Sign in with Google"),
             "{text}"
         );
+        // A line divides the buttons from the e-mail form.
+        assert!(text.contains("or sign in with e-mail"), "{text}");
     }
 
     // Unverified e-mail addresses are refused by both.
@@ -304,7 +308,14 @@ async fn phone_signs_in_with_apple_natively() {
         team_id = "TEAM123456"
         key_id = "KEY1234567"
         private_key_file = '{p8}'
+        [[sign_in.oidc]]
+        id = "google"
+        label = "Google"
+        issuer = "{idp}"
+        client_id = "g"
+        client_secret = "s"
         "#,
+        idp = m.base,
         db = dir.path().join("c.db").display(),
         gw = dir.path().join("gateway").display(),
         p8 = p8.display(),
@@ -433,6 +444,15 @@ async fn phone_signs_in_with_apple_natively() {
         to.starts_with("/auth/apple/start?return_to=%2Factivate%3Fcode%3D"),
         "{to}"
     );
+    // The server's own sign-in page: Apple's button, then Google's, with the
+    // apps' words.
+    let text = http.get(format!("{base}/signin")).send().await.unwrap();
+    let text = text.text().await.unwrap();
+    let apple_at = text.find("Sign in with Apple").expect("Apple's button");
+    let google_at = text.find("Sign in with Google").expect("Google's button");
+    assert!(apple_at < google_at, "{text}");
+    // No e-mail sign-in on this server: nothing to divide them from.
+    assert!(!text.contains("or sign in with e-mail"), "{text}");
     // Without `via`, the server's own sign-in page as before.
     let r = http
         .get(format!("{base}/activate?code={code}"))
