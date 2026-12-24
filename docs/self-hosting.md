@@ -101,6 +101,8 @@ client_secret = "env:HOPDIR_GOOGLE_SECRET"
 
 The apps' Google button opens the browser straight at Google on every system, so no iOS or Android client is needed.
 
+For GitHub, in GitHub › Settings › Developer settings › OAuth Apps: create an OAuth app with the authorization callback URL `https://hopdir.example.com/auth/github/callback`, and generate a client secret. The apps' GitHub button opens the browser straight at GitHub. The server asks only for the e-mail addresses (`user:email`), uses the primary one, which must be verified, and does not keep GitHub's token.
+
 For Apple, in the Apple Developer portal: create a Services ID (its `client_id`) with Sign in with Apple, your domain and the return URL above; and a key for Sign in with Apple (`key_id`, the `.p8` file). The apps also have an Apple button (ADR 0064): the desktop app and Android open the browser straight at Apple; the iPhone app uses Apple's own sheet and sends its token to `POST /v1/app/login/apple`. `app_ids` lists the app bundle ids whose tokens the server accepts (default `["com.hopdir.app"]`, the official app). When an account that uses Apple is deleted, Apple asks the user to confirm and the server revokes its access there; it stores no Apple tokens. For the iPhone app this needs a key of the team that owns the app, so on your own server its users see how to remove Hopdir in their Apple Account instead.
 
 `docker compose exec hopdir-server hopdir-server check` validates the file and the database without starting anything.

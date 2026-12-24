@@ -43,13 +43,16 @@ button:hover, .btn:hover { border-color: #3a4256; background: rgba(255, 255, 255
 .btn { margin-bottom: 10px; }
 /* The branded sign-in buttons, as in the apps. The thin border keeps the
    black one visible on this dark page. */
-.btn.apple, .btn.google { display: flex; align-items: center; justify-content: center; }
+.btn.apple, .btn.google, .btn.github { display: flex; align-items: center; justify-content: center; }
 .btn.apple { gap: 8px; background: #000; border-color: #3a4256; color: #fff; }
 .btn.apple:hover { background: #1d1d1f; border-color: #3a4256; }
 .btn.apple svg { width: 16px; height: 16px; margin-top: -2px; }
 .btn.google { gap: 10px; background: #fff; border-color: #747775; color: #1f1f1f; }
 .btn.google:hover { background: #f2f2f2; border-color: #747775; }
 .btn.google svg { width: 16px; height: 16px; }
+.btn.github { gap: 10px; background: #24292f; border-color: #57606a; color: #fff; }
+.btn.github:hover { background: #32383f; border-color: #57606a; }
+.btn.github svg { width: 16px; height: 16px; }
 /* Between the sign-in buttons and the e-mail form: a line with words in it. */
 .or { display: flex; align-items: center; gap: 12px; margin: 20px 0 16px; color: var(--muted); font-size: 14px; }
 .or::before, .or::after { content: ""; flex: 1; height: 1px; background: var(--line); }

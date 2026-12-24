@@ -70,7 +70,7 @@ local = true
 # client_id = "….apps.googleusercontent.com"
 # client_secret = "env:HOPDIR_GOOGLE_SECRET"
 
-# GitHub. Callback URL to register: <public_url>/auth/github/callback
+# GitHub (an OAuth app; the apps have a button for it). Callback URL to register: <public_url>/auth/github/callback
 # [sign_in.github]
 # client_id = "…"
 # client_secret = "env:HOPDIR_GITHUB_SECRET"

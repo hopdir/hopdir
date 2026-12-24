@@ -77,6 +77,9 @@ const GOOGLE_LOGO: &str = "<svg viewBox='0 0 48 48' aria-hidden=true>\
     <path fill='#FBBC05' d='M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z'/>\
     <path fill='#34A853' d='M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z'/></svg>";
 
+/// GitHub's mark, from its Octicons, in white on a dark button (ADR 0100).
+const GITHUB_LOGO: &str = "<svg viewBox='0 0 24 24' aria-hidden=true><path fill='currentColor' d='M10.226 17.284c-2.965-.36-5.054-2.493-5.054-5.256 0-1.123.404-2.336 1.078-3.144-.292-.741-.247-2.314.09-2.965.898-.112 2.111.36 2.83 1.01.853-.269 1.752-.404 2.853-.404 1.1 0 1.999.135 2.807.382.696-.629 1.932-1.1 2.83-.988.315.606.36 2.179.067 2.942.72.854 1.101 2 1.101 3.167 0 2.763-2.089 4.852-5.098 5.234.763.494 1.28 1.572 1.28 2.807v2.336c0 .674.561 1.056 1.235.786 4.066-1.55 7.255-5.615 7.255-10.646C23.5 6.188 18.334 1 11.978 1 5.62 1 .5 6.188.5 12.545c0 4.986 3.167 9.12 7.435 10.669.606.225 1.19-.18 1.19-.786V20.63a2.9 2.9 0 0 1-1.078.224c-1.483 0-2.359-.808-2.987-2.313-.247-.607-.517-.966-1.034-1.033-.27-.023-.359-.135-.359-.27 0-.27.45-.471.898-.471.652 0 1.213.404 1.797 1.235.45.651.921.943 1.483.943.561 0 .92-.202 1.437-.719.382-.381.674-.718.944-.943'/></svg>";
+
 fn page(title: &str, body: &str) -> Response {
     let html = format!(
         "<!doctype html><html lang=en><head><meta charset=utf-8>\
@@ -239,33 +242,35 @@ pub struct ReturnTo {
 pub async fn signin_page(State(app): State<App>, Query(q): Query<ReturnTo>) -> Response {
     let rt = esc(&safe_return(q.return_to.as_deref()));
     let mut body = String::new();
-    // Apple's and Google's buttons first and in this order, looking and reading
-    // as in the apps.
-    let mut providers: Vec<_> = app.oidc.iter().collect();
-    providers.sort_by_key(|p| match p.id.as_str() {
+    // Apple's, Google's and GitHub's buttons first and in this order, looking
+    // and reading as in the apps.
+    let mut providers: Vec<(&str, &str)> = app
+        .oidc
+        .iter()
+        .map(|p| (p.id.as_str(), p.label.as_str()))
+        .collect();
+    if app.github.is_some() {
+        providers.push(("github", "GitHub"));
+    }
+    providers.sort_by_key(|(id, _)| match *id {
         "apple" => 0,
         "google" => 1,
-        _ => 2,
+        "github" => 2,
+        _ => 3,
     });
-    for p in providers {
-        let (class, logo, verb) = match p.id.as_str() {
+    for (id, label) in providers {
+        let (class, logo, verb) = match id {
             "apple" => ("'btn apple'", APPLE_LOGO, "Sign in"),
             "google" => ("'btn google'", GOOGLE_LOGO, "Sign in"),
+            "github" => ("'btn github'", GITHUB_LOGO, "Sign in"),
             _ => ("btn", "", "Continue"),
         };
         let _ = write!(
             body,
             "<a class={class} href='/auth/{id}/start?return_to={r}'>{logo}{verb} with {l}</a>",
-            id = esc(&p.id),
-            l = esc(&p.label),
+            id = esc(id),
+            l = esc(label),
             r = urlencode(&safe_return(q.return_to.as_deref()))
-        );
-    }
-    if app.github.is_some() {
-        let _ = write!(
-            body,
-            "<a class=btn href='/auth/github/start?return_to={}'>Continue with GitHub</a>",
-            urlencode(&safe_return(q.return_to.as_deref()))
         );
     }
     if !body.is_empty() && (app.mailer.is_some() || app.config.sign_in.local) {
@@ -513,9 +518,9 @@ pub async fn oauth_callback_post(
 #[derive(Deserialize)]
 pub struct CodeQuery {
     code: Option<String>,
-    /// A sign-in method's id (`apple`, `google`): when not signed in, go
-    /// straight there instead of the sign-in page (the apps' Apple and
-    /// Google buttons, ADR 0064, ADR 0097). Ignored if not offered here.
+    /// A sign-in method's id (`apple`, `google`, `github`): when not signed
+    /// in, go straight there instead of the sign-in page (the apps' buttons,
+    /// ADR 0064, ADR 0097, ADR 0100). Ignored if not offered here.
     via: Option<String>,
 }
 
@@ -530,19 +535,18 @@ pub async fn activate_page(
         None => "/activate".to_owned(),
     };
     // The id comes from the configuration, never from the address.
-    let via = q
-        .via
-        .as_deref()
-        .and_then(|v| app.oidc.iter().find(|p| p.id == v));
-    if let Some(p) = via
+    let via = q.via.as_deref().and_then(|v| {
+        let oidc = app.oidc.iter().map(|p| p.id.as_str());
+        oidc.chain(app.github.as_ref().map(|_| "github"))
+            .find(|id| *id == v)
+    });
+    if let Some(id) = via
         && session(&app, &headers).await?.is_none()
     {
-        return Err(Redirect::to(&format!(
-            "/auth/{}/start?return_to={}",
-            p.id,
-            urlencode(&here)
-        ))
-        .into_response());
+        return Err(
+            Redirect::to(&format!("/auth/{id}/start?return_to={}", urlencode(&here)))
+                .into_response(),
+        );
     }
     let s = require(&app, &headers, &here).await?;
     let code = q

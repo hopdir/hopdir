@@ -228,8 +228,25 @@ async fn oidc_and_github_sign_in() {
         text.contains("Signed in as <!--email_off-->oidc@example.com<!--/email_off-->"),
         "{text}"
     );
+    // The apps' GitHub button (ADR 0100) does the same at GitHub.
+    let browser = reqwest::Client::builder()
+        .cookie_store(true)
+        .build()
+        .unwrap();
+    let r = browser
+        .get(format!("{base}/activate?code=ABCD-EFGH&via=github"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.url().path(), "/activate");
+    assert_eq!(r.url().query(), Some("code=ABCD-EFGH"));
+    let text = r.text().await.unwrap();
+    assert!(
+        text.contains("Signed in as <!--email_off-->gh@example.com<!--/email_off-->"),
+        "{text}"
+    );
     // A method this server does not offer: its own sign-in page, which has
-    // the Google button.
+    // the Google button and then GitHub's.
     for via in ["apple", "unknown", "//evil.example"] {
         let r = reqwest::get(format!("{base}/activate?code=ABCD-EFGH&via={via}"))
             .await
@@ -238,6 +255,12 @@ async fn oidc_and_github_sign_in() {
         let text = r.text().await.unwrap();
         assert!(
             text.contains("href='/auth/google/start?") && text.contains("Sign in with Google"),
+            "{text}"
+        );
+        let google = text.find("href='/auth/google/start?").unwrap();
+        let github = text.find("href='/auth/github/start?").unwrap();
+        assert!(
+            google < github && text.contains("Sign in with GitHub"),
             "{text}"
         );
         // A line divides the buttons from the e-mail form.
