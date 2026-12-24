@@ -28,7 +28,7 @@ pub mod watch;
 pub mod write;
 
 pub use path::{NameError, PathError, PathRules, ShareRoot};
-pub use server::{DataSink, HomeRouteHook, Refusal, ServeSession, Server};
+pub use server::{DataSink, HomeRouteHook, PhoneRouteHook, Refusal, ServeSession, Server};
 pub use shares::{MissingShare, Share, ShareEntry, ShareError, ShareRegistry};
 pub use trash::TrashBin;
 

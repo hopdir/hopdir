@@ -201,6 +201,37 @@ impl Body for HomeRoute {
     const KIND: MessageKind = MessageKind::HOME_ROUTE;
 }
 
+/// `PHONE_ROUTE`: a phone's gateway asks this computer to let the phone in
+/// from anywhere, with the phone's own key ([`crate::PHONE_ALPN`], ADR 0095).
+/// A gateway has one phone: a new key replaces the one before. Answered with
+/// [`PhoneRoute`]; `PERMISSION_DENIED` for devices that are not gateways.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetPhoneRoute {
+    /// The phone's public key. The app makes a new pair at every start.
+    pub key: [u8; 32],
+}
+
+impl Body for GetPhoneRoute {
+    const KIND: MessageKind = MessageKind::PHONE_ROUTE;
+}
+
+/// Answer to [`GetPhoneRoute`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhoneRoute {
+    /// This computer's public key: the phone accepts no other.
+    pub node: [u8; 32],
+    /// The relay it can be found through, if it uses one.
+    pub relay: Option<String>,
+    /// Its known addresses (`203.0.113.7:51820`).
+    pub addresses: Vec<String>,
+    /// The bearer token of [`HomeRoute`].
+    pub token: String,
+}
+
+impl Body for PhoneRoute {
+    const KIND: MessageKind = MessageKind::PHONE_ROUTE;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -272,5 +303,21 @@ mod tests {
             [&n[..], &n[..], &[1]].concat()
         );
         assert_eq!(enc(Frame::request(0, &Access { write: true })), [1]);
+        assert_eq!(
+            enc(Frame::request(1, &GetPhoneRoute { key: [7; 32] })),
+            [7; 32]
+        );
+        assert_eq!(
+            enc(Frame::request(
+                1,
+                &PhoneRoute {
+                    node: [9; 32],
+                    relay: Some("r".into()),
+                    addresses: vec!["a".into()],
+                    token: "t".into(),
+                }
+            )),
+            [&[9; 32][..], &[1, 1, b'r', 1, 1, b'a', 1, b't']].concat()
+        );
     }
 }

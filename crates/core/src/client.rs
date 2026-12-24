@@ -16,8 +16,8 @@ use hopdir_proto::{
         MediaProbed,
     },
     write::{
-        Create, Done, Fsync, GetHomeRoute, HomeRoute, MkDir, Rename, SetAttr, Trash, Trashed,
-        WRITE_MAX_LEN, Write,
+        Create, Done, Fsync, GetHomeRoute, GetPhoneRoute, HomeRoute, MkDir, PhoneRoute, Rename,
+        SetAttr, Trash, Trashed, WRITE_MAX_LEN, Write,
     },
 };
 
@@ -501,6 +501,21 @@ impl RemoteFs {
             });
         }
         self.call(&GetHomeRoute {}).await
+    }
+
+    /// Asks the owner to let this gateway's phone in with `key` (gateways
+    /// only, ADR 0095).
+    pub async fn phone_route(&self, key: iroh::PublicKey) -> Result<PhoneRoute, ClientError> {
+        if !self.capabilities().contains(Capabilities::PHONE_ROUTE) {
+            return Err(ClientError::Remote {
+                code: ErrorCode::UNSUPPORTED,
+                message: "this computer runs an older Hopdir".into(),
+            });
+        }
+        self.call(&GetPhoneRoute {
+            key: *key.as_bytes(),
+        })
+        .await
     }
 
     /// A lease on `node`: the one held, or a new one. `None` if the owner

@@ -24,6 +24,12 @@ pub const ALL: &[(&str, Scenario)] = &[
     ("symmetric_nat_falls_back_to_relay", || {
         Box::pin(symmetric_nat_relay())
     }),
+    ("phone_reaches_home_directly", || {
+        Box::pin(phone_link(Net::Home, Net::Home))
+    }),
+    ("phone_without_direct_path_is_refused", || {
+        Box::pin(phone_link(Net::Symmetric, Net::Symmetric))
+    }),
     ("reconnect_after_cable_pulled_3s", || {
         Box::pin(reconnect(Outage::CablePulled, Duration::from_secs(3)))
     }),
@@ -235,6 +241,97 @@ async fn nat_holepunch() -> Result<String> {
         .await??;
     drop(_stop);
     b_task.await??;
+    drop(relay);
+    Ok(summary)
+}
+
+/// A phone app on another network than the computer (ADR 0095), knowing only
+/// its key and the relay: a link opens if hole punching works, and none does
+/// if only the relay could carry it. The computer answers with an echo here.
+async fn phone_link(phone_net: Net, computer_net: Net) -> Result<String> {
+    use hopdir_phone_link::{Computer, LinkError, Links};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let sim = Sim::new().await?;
+    let dc = sim.router("dc", Net::Public).await?;
+    let relay = sim.relay(&dc).await?;
+    let away = sim.router("away", phone_net).await?;
+    let home = sim.router("home", computer_net).await?;
+    let phone_dev = sim.device("phone", &away).await?;
+    let pc_dev = sim.device("pc", &home).await?;
+    let (gateway, pc) = (DeviceKey::generate(), DeviceKey::generate());
+    let links = Links::with_roots(relay.roots());
+    let phone_key: iroh::PublicKey = links.key().parse()?;
+
+    let (stop, stopped) = oneshot::channel::<()>();
+    let cfg = sim::config(&pc, Some(&relay), false);
+    let gateway = gateway.public();
+    let pc_task = pc_dev.spawn(async move |_| -> Result<()> {
+        let node = Node::bind(cfg).await?;
+        node.allow().insert(gateway);
+        node.allow().allow_phone(phone_key, gateway);
+        let n = node.clone();
+        let serve = tokio::spawn(async move {
+            while let Some(conn) = n.accept_phone().await {
+                tokio::spawn(async move {
+                    while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                        tokio::spawn(async move {
+                            let _ = tokio::io::copy(&mut recv, &mut send).await;
+                            let _ = send.finish();
+                        });
+                    }
+                });
+            }
+        });
+        let _ = stopped.await;
+        serve.abort();
+        node.close().await;
+        Ok(())
+    })?;
+
+    let (node, url) = (pc.public().to_string(), relay.url.to_string());
+    let summary = phone_dev
+        .spawn(async move |_| -> Result<String> {
+            let start = Instant::now();
+            // The computer may still be starting.
+            let opened = loop {
+                let there = Computer::new(&node, Some(&url), [])?;
+                match links.open(there).await {
+                    Err(LinkError::Connect(e)) if start.elapsed() < T => {
+                        tracing::debug!(error = %e, "retry");
+                    }
+                    r => break r,
+                }
+            };
+            let took = start.elapsed();
+            if matches!(phone_net, Net::Symmetric) {
+                ensure!(opened == Err(LinkError::NotDirect), "{opened:?}");
+                return Ok(format!("no direct path: refused after {took:.2?}"));
+            }
+            let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", opened?)).await?;
+            let sent: Vec<u8> = (0..(1u32 << 20)).map(|i| (i % 251) as u8).collect();
+            let (mut r, mut w) = tcp.split();
+            let mut got = Vec::new();
+            let write = async {
+                w.write_all(&sent).await?;
+                w.shutdown().await
+            };
+            let (a, b) = tokio::join!(write, r.read_to_end(&mut got));
+            a?;
+            b?;
+            ensure!(
+                got == sent,
+                "{} of {} bytes came back",
+                got.len(),
+                sent.len()
+            );
+            Ok(format!(
+                "direct link after {took:.2?}; 1 MiB there and back"
+            ))
+        })?
+        .await??;
+    drop(stop);
+    pc_task.await??;
     drop(relay);
     Ok(summary)
 }

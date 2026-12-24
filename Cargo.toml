@@ -5,7 +5,7 @@ members = ["crates/*"]
 exclude = ["third_party"]
 
 [workspace.package]
-version = "0.1.14"
+version = "0.1.15"
 edition = "2024"
 rust-version = "1.97"
 repository = "https://github.com/hopdir/hopdir"
@@ -29,6 +29,7 @@ hopdir-vfs = { path = "crates/vfs" }
 hopdir-ipc = { path = "crates/ipc" }
 hopdir-core = { path = "crates/core" }
 hopdir-mcp = { path = "crates/mcp" }
+hopdir-phone-link = { path = "crates/phone-link" }
 hopdir-coordinator = { path = "crates/coordinator" }
 
 # External crates. Versions live here only; crates use `name.workspace = true`.

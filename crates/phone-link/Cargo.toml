@@ -1,0 +1,25 @@
+[package]
+name = "hopdir-phone-link"
+description = "The direct way from the phone and TV apps to a computer (ADR 0095)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+# The static library goes into the iOS and tvOS apps; the tests use the other.
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+hopdir-proto.workspace = true
+# Not the workspace's entry: its default features include
+# `fast-apple-datapath`, which calls private Apple functions that the App
+# Store does not accept, and the port mapper, which a phone has no use for.
+iroh = { version = "1.6", default-features = false, features = ["tls-ring"] }
+tokio = { workspace = true, features = ["net"] }
+tracing.workspace = true

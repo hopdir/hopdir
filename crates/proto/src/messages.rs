@@ -34,6 +34,8 @@ impl Capabilities {
     pub const MEDIA: Self = Self(1 << 4);
     /// The phone's home network route: `HOME_ROUTE` (ADR 0077).
     pub const HOME_ROUTE: Self = Self(1 << 5);
+    /// The phone's direct route from anywhere: `PHONE_ROUTE` (ADR 0095).
+    pub const PHONE_ROUTE: Self = Self(1 << 6);
     /// Write operations and the `ACCESS` event (ADR 0075, 0076).
     pub const WRITE: Self = Self(1 << 63);
 
@@ -45,6 +47,7 @@ impl Capabilities {
             | Self::ZSTD.0
             | Self::MEDIA.0
             | Self::HOME_ROUTE.0
+            | Self::PHONE_ROUTE.0
             | Self::WRITE.0,
     );
 

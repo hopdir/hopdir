@@ -278,6 +278,8 @@ impl Daemon {
         if let Some(server) = me.inst.server() {
             server.enable_media(me.home.media_dir());
             server.set_home_route(home_route_hook(Arc::downgrade(&me)));
+            server.set_phone_route(phone_route_hook(Arc::downgrade(&me)));
+            tokio::spawn(accept_phones(me.inst.node().clone(), Arc::downgrade(&me)));
             tokio::spawn(recheck_missing_shares(Arc::downgrade(&me)));
             tokio::spawn(look_for_media_tools(Arc::downgrade(&me)));
         }
@@ -750,17 +752,23 @@ impl Daemon {
     }
 
     /// `GET /v1/app/routes`: how the phone reaches the online computers on
-    /// its own network (ADR 0077). Computers that do not offer it are left
-    /// out, and one that does not answer does not delay the others long.
-    pub async fn app_routes(&self) -> hopdir_ipc::app::Routes {
+    /// its own network (ADR 0077) and, with the phone's own `key`, from
+    /// anywhere (ADR 0095). Computers that do not offer it are left out, and
+    /// one that does not answer does not delay the others long.
+    pub async fn app_routes(&self, key: Option<PublicKey>) -> hopdir_ipc::app::Routes {
         use base64::Engine as _;
         let online = self.device_infos().into_iter().filter(|d| d.online);
         let asked = online.map(|d| async move {
             let ask = async {
                 let fs = self.inst.remote(&d.name).await.ok()?;
-                fs.home_route().await.ok()
+                let home = fs.home_route().await.ok()?;
+                let far = match key {
+                    Some(key) => fs.phone_route(key).await.ok(),
+                    None => None,
+                };
+                Some((home, far))
             };
-            let r = tokio::time::timeout(Duration::from_secs(3), ask)
+            let (r, far) = tokio::time::timeout(Duration::from_secs(3), ask)
                 .await
                 .ok()??;
             Some(hopdir_ipc::app::Route {
@@ -769,6 +777,13 @@ impl Daemon {
                 port: r.port,
                 ca: base64::engine::general_purpose::STANDARD.encode(r.ca),
                 token: r.token,
+                far: far.and_then(|f| {
+                    Some(hopdir_ipc::app::FarRoute {
+                        node: PublicKey::from_bytes(&f.node).ok()?.to_string(),
+                        relay: f.relay,
+                        addresses: f.addresses,
+                    })
+                }),
             })
         });
         hopdir_ipc::app::Routes {
@@ -1725,6 +1740,54 @@ fn home_route_hook(daemon: std::sync::Weak<Daemon>) -> hopdir_serve::HomeRouteHo
             }
         })
     }))
+}
+
+/// Lets a gateway's phone in from anywhere (ADR 0095), under the same
+/// conditions as [`home_route_hook`].
+fn phone_route_hook(daemon: std::sync::Weak<Daemon>) -> hopdir_serve::PhoneRouteHook {
+    hopdir_serve::PhoneRouteHook(Box::new(move |peer, phone| {
+        let daemon = daemon.clone();
+        Box::pin(async move {
+            let d = daemon.upgrade()?;
+            if !d.inst.is_client(&peer) {
+                return None;
+            }
+            let token = match d.phone_server().await {
+                Ok(slot) => slot.as_ref()?.gateway_token(peer),
+                Err(e) => {
+                    tracing::warn!(error = %e, "no direct route for phones");
+                    return None;
+                }
+            };
+            let node = d.inst.node();
+            node.allow().allow_phone(phone, peer);
+            let addr = node.addr();
+            Some(hopdir_proto::write::PhoneRoute {
+                node: *node.id().as_bytes(),
+                relay: addr.relay_urls().next().map(ToString::to_string),
+                addresses: addr.ip_addrs().map(ToString::to_string).collect(),
+                token,
+            })
+        })
+    }))
+}
+
+/// Serves the phones that reach this computer directly (ADR 0095).
+async fn accept_phones(node: hopdir_net::Node, daemon: std::sync::Weak<Daemon>) {
+    while let Some(conn) = node.accept_phone().await {
+        let Some(d) = daemon.upgrade() else { return };
+        let Some(gateway) = node.allow().phone_gateway(&conn.remote_id()) else {
+            continue;
+        };
+        match d.phone_server().await {
+            Ok(slot) => {
+                if let Some(s) = slot.as_ref() {
+                    s.serve(conn, gateway);
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "cannot serve a phone"),
+        }
+    }
 }
 
 /// How often a missing share's folder is looked for again.

@@ -12,6 +12,9 @@
 //!   and a token (ADR 0077). Such a token opens this computer's own folders
 //!   only, is never written to disk, and works while the phone is in the
 //!   account.
+//! - The account's phones also reach it from anywhere, over a QUIC
+//!   connection of their own (ADR 0095): each of its streams is one HTTP
+//!   connection here. Pairing is not offered there.
 
 pub mod link;
 pub mod store;
@@ -297,12 +300,37 @@ impl PhoneServer {
         lock(&self.state.phones).entries()
     }
 
-    /// How the phone behind `gateway` reaches this computer directly.
-    pub fn home_route(&self, gateway: iroh::PublicKey) -> hopdir_proto::write::HomeRoute {
-        let token = lock(&self.state.gateways)
+    /// The token of the phone behind `gateway`.
+    pub(crate) fn gateway_token(&self, gateway: iroh::PublicKey) -> String {
+        lock(&self.state.gateways)
             .entry(gateway)
             .or_insert_with(|| new_token("hdg_"))
-            .clone();
+            .clone()
+    }
+
+    /// Answers the phone behind `gateway` on its own connection (ADR 0095)
+    /// until it closes.
+    pub(crate) fn serve(&self, conn: iroh::endpoint::Connection, gateway: iroh::PublicKey) {
+        let state = Arc::downgrade(&self.state);
+        tracing::info!(phone = %conn.remote_id().fmt_short(), "phone connected");
+        tokio::spawn(async move {
+            while let Ok((send, recv)) = conn.accept_bi().await {
+                let Some(state) = state
+                    .upgrade()
+                    .filter(|s| !s.stopped.load(Ordering::SeqCst))
+                else {
+                    break;
+                };
+                let stream = tokio::io::join(recv, send);
+                tokio::spawn(serve_http(stream, state, Some(gateway)));
+            }
+            conn.close(hopdir_net::close_code::NORMAL, b"");
+        });
+    }
+
+    /// How the phone behind `gateway` reaches this computer directly.
+    pub fn home_route(&self, gateway: iroh::PublicKey) -> hopdir_proto::write::HomeRoute {
+        let token = self.gateway_token(gateway);
         hopdir_proto::write::HomeRoute {
             addresses: lock(&self.state.covered)
                 .0
@@ -499,18 +527,28 @@ async fn accept_loop(listener: TcpListener, tls: tokio_rustls::TlsAcceptor, stat
             else {
                 return;
             };
-            let svc = service_fn(move |req| {
-                let state = Arc::clone(&state);
-                async move { Ok::<_, Infallible>(state.handle(req).await) }
-            });
-            if let Err(e) = http1::Builder::new()
-                .keep_alive(true)
-                .serve_connection(TokioIo::new(stream), svc)
-                .await
-            {
-                tracing::debug!(error = %e, "phone connection");
-            }
+            serve_http(stream, state, None).await;
         });
+    }
+}
+
+/// Answers one HTTP connection: from the home network, or with `far` from
+/// the phone behind that gateway (ADR 0095).
+async fn serve_http(
+    stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    state: Arc<State>,
+    far: Option<iroh::PublicKey>,
+) {
+    let svc = service_fn(move |req| {
+        let state = Arc::clone(&state);
+        async move { Ok::<_, Infallible>(state.handle(req, far).await) }
+    });
+    if let Err(e) = http1::Builder::new()
+        .keep_alive(true)
+        .serve_connection(TokioIo::new(stream), svc)
+        .await
+    {
+        tracing::debug!(error = %e, "phone connection");
     }
 }
 
@@ -627,9 +665,10 @@ fn path_query(req: &Request<Incoming>) -> Option<String> {
 }
 
 impl State {
-    async fn handle(&self, req: Request<Incoming>) -> Response<Body> {
+    async fn handle(&self, req: Request<Incoming>, far: Option<iroh::PublicKey>) -> Response<Body> {
         let path = req.uri().path().to_owned();
-        if req.method() == Method::POST && path == "/v1/app/pair" {
+        // At home only: a code is not for guessing from elsewhere.
+        if req.method() == Method::POST && path == "/v1/app/pair" && far.is_none() {
             return self.pair(req).await;
         }
         // Players fetch HLS without our header: the session id is the key.
@@ -650,7 +689,11 @@ impl State {
                 Err(e) => media_fail(&e),
             };
         }
-        let Some(phone) = self.client_of(&req) else {
+        let phone = self
+            .client_of(&req)
+            // From afar, a phone shows its own token and no other.
+            .filter(|p| far.is_none_or(|g| *p == PhoneClient::Gateway(g)));
+        let Some(phone) = phone else {
             return fail(
                 StatusCode::UNAUTHORIZED,
                 "This phone is no longer paired with this computer. Pair it again.",

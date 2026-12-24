@@ -292,6 +292,7 @@ impl Coordinator {
                     &app.config.relay,
                     app.store.clone(),
                     app.config.billing.clone(),
+                    app.gateway.clone(),
                 )
                 .await
                 .map_err(StartError::Relay)?,

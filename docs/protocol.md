@@ -81,6 +81,7 @@ HelloReject  { reason: u16, versions: {min, max}, software: String, message: Str
   | 3 | `ZSTD` |
   | 4 | `MEDIA`: the `MEDIA_*` requests (ADR 0070) |
   | 5 | `HOME_ROUTE`: the `HOME_ROUTE` request (ADR 0077) |
+  | 6 | `PHONE_ROUTE`: the `PHONE_ROUTE` request (ADR 0095) |
   | 63 | `WRITE`: the write requests and the `ACCESS` event (ADR 0075, ADR 0076) |
 
 - **Reject reasons:** `1` version unsupported, `2` not allowed, `3` shutting down.
@@ -110,6 +111,7 @@ HelloReject  { reason: u16, versions: {min, max}, software: String, message: Str
 | `0x010B` | `LIST_SHARES` | `{}` → `SharesList {shares: [ShareInfo {name, attr}]}` | |
 | `0x010C` | `READ_PACKED` | same body as `READ` → packed blocks | **data stream only**; needs `ZSTD`; §8 |
 | `0x010D` | `HOME_ROUTE` | `{}` → `HomeRoute {addresses: [String], port: u16, ca: bytes, token: String}` | needs `HOME_ROUTE`; for phone gateways only; §11 |
+| `0x010E` | `PHONE_ROUTE` | `{key: [u8; 32]}` → `PhoneRoute {node: [u8; 32], relay: Option<String>, addresses: [String], token: String}` | needs `PHONE_ROUTE`; for phone gateways only; §11 |
 | `0x0201` | `WRITE` | `{node, offset: u64, len: u32}`, then `len` raw bytes → `Done {attr}` | **data stream only**; §10 |
 | `0x0202` | `FSYNC` | `{node}` → `Done {attr}` | §10 |
 | `0x0203` | `CREATE` | `{node, exclusive: bool, mode: Option<u32>}` → `Done {attr}` | §10 |
@@ -258,3 +260,5 @@ Decided in ADR 0075 and ADR 0076. Needs capability `WRITE` on both sides.
 ## 11. The way home for phones
 
 Decided in ADR 0077. A phone's gateway sends `HOME_ROUTE {}`; any other device gets `PERMISSION_DENIED`. The owner starts its phone server (ADR 0037) if it is not running and answers with its private IPv4 addresses, the HTTPS port, its certificate authority (DER) and a bearer token for that gateway's phone. The token opens the owner's own shares only, with the rights of the gateway's key. It is never stored and ends with the owner's process, or when the gateway leaves the account.
+
+**From other networks (ADR 0095).** The app makes an iroh key pair at every start and gives the server the public half. The gateway passes it on with `PHONE_ROUTE {key}`. The owner then accepts that key, for as long as the gateway is in the account and until the gateway names another one, on the ALPN `hopdir/phone/1` only, and answers with its own key, its relay, its known addresses and the token above. On that ALPN there is no `HELLO`: every bidirectional stream the phone opens is one HTTP/1.1 connection to the phone server. The token is still required, and it must be the one of that phone's gateway. Pairing (`/v1/app/pair`) is not offered there. The server's relay admits the phone's key as its gateway's device.

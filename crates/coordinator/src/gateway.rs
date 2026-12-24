@@ -32,7 +32,7 @@ use axum::{
 use hopdir_core::{
     Account, Daemon, Home, Role, Settings,
     ipc::{self, app},
-    net::DeviceKey,
+    net::{DeviceKey, PublicKey},
 };
 use serde::Deserialize;
 
@@ -116,6 +116,9 @@ pub struct Gateways {
     /// The phone (gateway device id) of each media session (ADR 0070):
     /// players fetch HLS without the phone's token.
     media: Mutex<HashMap<String, String>>,
+    /// The key each phone's app connects with itself, by gateway device id
+    /// (ADR 0095). The relay lets it in as that device.
+    phones: Mutex<HashMap<String, PublicKey>>,
 }
 
 impl std::fmt::Debug for Gateways {
@@ -143,7 +146,22 @@ impl Gateways {
             running: tokio::sync::Mutex::new(HashMap::new()),
             starting: Mutex::new(HashMap::new()),
             media: Mutex::new(HashMap::new()),
+            phones: Mutex::default(),
         })
+    }
+
+    fn phones(&self) -> std::sync::MutexGuard<'_, HashMap<String, PublicKey>> {
+        self.phones
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The gateway device whose phone connects with `key`.
+    pub fn device_of_phone(&self, key: &PublicKey) -> Option<String> {
+        self.phones()
+            .iter()
+            .find(|(_, k)| *k == key)
+            .map(|(id, _)| id.clone())
     }
 
     /// Sets how gateways reach this coordinator; called once it listens.
@@ -275,6 +293,7 @@ impl Gateways {
 
     /// Stops a phone's gateway and deletes its key (revoked or signed out).
     pub async fn forget(&self, device_id: &str) {
+        self.phones().remove(device_id);
         let slot = self.slot(device_id);
         let _one = slot.lock().await;
         if let Some(r) = self.running.lock().await.remove(device_id) {
@@ -368,6 +387,12 @@ fn gateways(app: &App) -> ApiResult<&Arc<Gateways>> {
 /// The phone's gateway, for its bearer token.
 async fn gateway_for(app: &App, headers: &HeaderMap) -> ApiResult<(Arc<Daemon>, Busy)> {
     let g = gateways(app)?;
+    let device = phone_from(app, headers).await?;
+    g.daemon(&device.id).await
+}
+
+/// The phone's gateway device, for its bearer token.
+async fn phone_from(app: &App, headers: &HeaderMap) -> ApiResult<crate::store::Device> {
     let device = api::paid_device_from(app, headers).await?;
     if !device.is_gateway() {
         return Err(Fail::new(
@@ -375,7 +400,7 @@ async fn gateway_for(app: &App, headers: &HeaderMap) -> ApiResult<(Arc<Daemon>, 
             "this token does not belong to a phone",
         ));
     }
-    g.daemon(&device.id).await
+    Ok(device)
 }
 
 /// `POST /v1/app/login/start`.
@@ -730,10 +755,38 @@ pub async fn upload_cancel(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// `GET /v1/app/routes` (ADR 0077).
-pub async fn routes(State(app): State<App>, headers: HeaderMap) -> ApiResult<Json<app::Routes>> {
-    let (d, _busy) = gateway_for(&app, &headers).await?;
-    Ok(Json(d.app_routes().await))
+/// `?key=…`: the app's own public key (hex).
+#[derive(Debug, Deserialize)]
+pub struct RoutesQuery {
+    key: Option<String>,
+}
+
+/// `GET /v1/app/routes[?key=…]` (ADR 0077, ADR 0095).
+pub async fn routes(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(q): Query<RoutesQuery>,
+) -> ApiResult<Json<app::Routes>> {
+    let g = gateways(&app)?;
+    let device = phone_from(&app, &headers).await?;
+    let key = match q.key {
+        None => None,
+        Some(k) => Some(
+            k.parse::<PublicKey>()
+                .map_err(|_| Fail::new(StatusCode::BAD_REQUEST, "not a key"))?,
+        ),
+    };
+    if let Some(key) = key {
+        // Keys are public: another phone's or a device's own is not taken.
+        if g.device_of_phone(&key).is_some_and(|id| id != device.id)
+            || app.store.device_by_key(&key.to_string()).await?.is_some()
+        {
+            return Err(Fail::new(StatusCode::CONFLICT, "this key is in use"));
+        }
+        g.phones().insert(device.id.clone(), key);
+    }
+    let (d, _busy) = g.daemon(&device.id).await?;
+    Ok(Json(d.app_routes(key).await))
 }
 
 // ---- videos adapted while they play (ADR 0070) -----------------------------

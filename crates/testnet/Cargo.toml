@@ -25,6 +25,7 @@ tempfile.workspace = true
 # never reach normal builds of the shipped binaries (ADR 0019).
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 hopdir-net.workspace = true
+hopdir-phone-link.workspace = true
 hopdir-proto.workspace = true
 anyhow.workspace = true
 iroh.workspace = true

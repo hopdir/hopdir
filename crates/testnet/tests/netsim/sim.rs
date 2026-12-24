@@ -139,6 +139,11 @@ pub struct Relay {
 }
 
 impl Relay {
+    /// What a phone trusts to use this relay.
+    pub fn roots(&self) -> iroh::tls::CaTlsConfig {
+        iroh::tls::CaTlsConfig::custom_roots([self.cert.clone()])
+    }
+
     /// Client settings for this relay, trusting its self-signed certificate.
     pub fn setting(&self) -> RelaySetting {
         RelaySetting::Relays {

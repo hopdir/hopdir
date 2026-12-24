@@ -579,6 +579,68 @@ async fn a_phone_changes_files_and_finds_the_way_home() {
     .await;
     assert!(s < 300 && folder.join("H").is_dir());
 
+    // The way from anywhere (ADR 0095): the app's own key, told to the
+    // computer by the server, opens a QUIC connection to the same server.
+    assert!(r.far.is_none(), "no key was given");
+    let links = hopdir_phone_link::Links::new();
+    let g = phone
+        .get(&format!("/v1/app/routes?key={}", links.key()), None)
+        .await;
+    assert_eq!(g.status, 200);
+    let routes: app::Routes = serde_json::from_slice(&g.body).unwrap();
+    let far = routes.routes[0].far.clone().unwrap();
+    assert_eq!(routes.routes[0].token, r.token);
+    let there = || {
+        hopdir_phone_link::Computer::new(
+            &far.node,
+            far.relay.as_deref(),
+            far.addresses.iter().map(String::as_str),
+        )
+        .unwrap()
+    };
+    let port = links.open(there()).await.unwrap();
+    let anywhere = Phone {
+        http: reqwest::Client::builder().no_proxy().build().unwrap(),
+        base: format!("http://127.0.0.1:{port}"),
+        token: r.token.clone(),
+    };
+    let big: Vec<u8> = (0..(8u32 << 20) + 3).map(|i| (i % 247) as u8).collect();
+    std::fs::write(folder.join("big.bin"), &big).unwrap();
+    let big_file = format!("/v1/app/file?path={}", q("pc/Docs/big.bin"));
+    let (whole, part) = tokio::join!(
+        anywhere.get(&big_file, None),
+        anywhere.get(&big_file, Some("bytes=5-9"))
+    );
+    assert!(whole.status == 200 && whole.body == big);
+    assert!(part.status == 206 && part.body == big[5..10]);
+    // The token is still asked for, and pairing is for the home network.
+    assert_eq!(
+        anywhere
+            .get_as(&big_file, None, Some("hdg_no"))
+            .await
+            .status,
+        401
+    );
+    let pair = json!({ "code": "AAAA-AAAA", "name": "x", "os": "ios" });
+    let (s, _) = post(&anywhere.http, &anywhere.base, "", "/v1/app/pair", pair).await;
+    assert_eq!(s, 401);
+    // A key nobody told the computer about is turned away.
+    let stranger = hopdir_phone_link::Links::new();
+    if let Ok(port) = stranger.open(there()).await {
+        // Refused only after the handshake: nothing gets through.
+        let r = anywhere
+            .http
+            .get(format!("http://127.0.0.1:{port}{big_file}"))
+            .bearer_auth(&r.token)
+            .send()
+            .await;
+        assert!(r.is_err(), "{r:?}");
+    }
+    // Keys in use are not handed to someone else.
+    let taken = format!("/v1/app/routes?key={}", far.node);
+    assert_eq!(phone.get(&taken, None).await.status, 409);
+    assert_eq!(phone.get("/v1/app/routes?key=zz", None).await.status, 400);
+
     // The computer lets this phone only read: on both ways.
     assert!(allow(hopdir_core::ipc::Access::Read).await);
     let body = json!({ "path": "pc/Docs/no" });
@@ -601,6 +663,13 @@ async fn a_phone_changes_files_and_finds_the_way_home() {
         Duration::from_secs(15),
         async || direct.get(&file, None).await.status == 401,
     )
+    .await;
+    // The connection from anywhere is closed, and its port with it.
+    until("the far way to end", Duration::from_secs(15), async || {
+        tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_err()
+    })
     .await;
     pc.shutdown().await;
     coord.shutdown().await;

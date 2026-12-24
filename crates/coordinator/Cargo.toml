@@ -45,6 +45,7 @@ webpki-roots.workspace = true
 
 [dev-dependencies]
 iroh.workspace = true
+hopdir-phone-link.workspace = true
 tempfile.workspace = true
 http.workspace = true
 tokio-websockets.workspace = true

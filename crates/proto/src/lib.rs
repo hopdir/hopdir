@@ -33,6 +33,12 @@ pub use version::{OutdatedSide, ProtocolVersion, VersionMismatch, VersionRange};
 /// produces a clear message instead of a failed TLS handshake.
 pub const ALPN: &[u8] = b"hopdir";
 
+/// QUIC ALPN of a phone or TV app that reaches a computer without the server
+/// (ADR 0095). Every stream it opens carries one HTTP/1.1 connection to the
+/// computer's phone server and nothing else. The dialing app and this crate's
+/// users share the name here.
+pub const PHONE_ALPN: &[u8] = b"hopdir/phone/1";
+
 /// The first byte of every QUIC stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StreamKind(pub u8);

@@ -5,7 +5,9 @@ use std::{
     time::Duration,
 };
 
-use hopdir_proto::{ALPN, Frame, HandshakeError, Hello, MessageKind, Offer, StreamKind};
+use hopdir_proto::{
+    ALPN, Frame, HandshakeError, Hello, MessageKind, Offer, PHONE_ALPN, StreamKind,
+};
 use iroh::{
     Endpoint, EndpointAddr, PublicKey, RelayConfig, RelayMap, RelayMode,
     address_lookup::MemoryLookup,
@@ -118,6 +120,8 @@ struct NodeInner {
     incoming: tokio::sync::Mutex<mpsc::Receiver<Result<PeerConnection, ConnectError>>>,
     /// Incoming pairing connections (ADR 0086).
     pairs: tokio::sync::Mutex<mpsc::Receiver<Connection>>,
+    /// Incoming connections of phones and TVs (ADR 0095).
+    phones: tokio::sync::Mutex<mpsc::Receiver<Connection>>,
     /// LAN discovery, when on.
     mdns: Option<MdnsAddressLookup>,
     tasks: Vec<JoinHandle<()>>,
@@ -183,7 +187,7 @@ impl Node {
         // publishing; nothing reaches third-party infrastructure (ADR 0018).
         let mut builder = Endpoint::builder(presets::Minimal)
             .secret_key(config.key.secret().clone())
-            .alpns(vec![ALPN.to_vec(), PAIR_ALPN.to_vec()])
+            .alpns(vec![ALPN.to_vec(), PAIR_ALPN.to_vec(), PHONE_ALPN.to_vec()])
             .hooks(AllowHook(config.allow.clone()))
             .transport_config(transport)
             .address_lookup(memory.clone());
@@ -244,12 +248,14 @@ impl Node {
         let registry: Registry = Arc::default();
         let (in_tx, in_rx) = mpsc::channel(64);
         let (pair_tx, pair_rx) = mpsc::channel(8);
+        let (phone_tx, phone_rx) = mpsc::channel(8);
         let accept_task = tokio::spawn(accept_loop(
             endpoint.clone(),
             config.offer.clone(),
             registry.clone(),
             in_tx,
             pair_tx,
+            phone_tx,
         ));
         let revoke_task = tokio::spawn(revocation_loop(config.allow.clone(), registry.clone()));
 
@@ -268,6 +274,7 @@ impl Node {
                 }),
                 incoming: tokio::sync::Mutex::new(in_rx),
                 pairs: tokio::sync::Mutex::new(pair_rx),
+                phones: tokio::sync::Mutex::new(phone_rx),
                 mdns,
                 tasks: vec![accept_task, revoke_task],
             }),
@@ -406,6 +413,13 @@ impl Node {
         self.inner.pairs.lock().await.recv().await
     }
 
+    /// The next connection of a phone or TV app let in with
+    /// [`AllowList::allow_phone`]. `None` once the node is closed. Only one
+    /// caller may wait at a time; without one, phones are turned away.
+    pub async fn accept_phone(&self) -> Option<Connection> {
+        self.inner.phones.lock().await.recv().await
+    }
+
     /// Closes the endpoint and every connection.
     pub async fn close(&self) {
         self.inner.endpoint.close().await;
@@ -491,12 +505,14 @@ async fn accept_loop(
     registry: Registry,
     tx: mpsc::Sender<Result<PeerConnection, ConnectError>>,
     pair_tx: mpsc::Sender<Connection>,
+    phone_tx: mpsc::Sender<Connection>,
 ) {
     while let Some(incoming) = endpoint.accept().await {
         let offer = offer.clone();
         let registry = registry.clone();
         let tx = tx.clone();
         let pair_tx = pair_tx.clone();
+        let phone_tx = phone_tx.clone();
         tokio::spawn(async move {
             // The allow-list hook has already run when this resolves.
             let conn = match incoming.await {
@@ -508,6 +524,13 @@ async fn accept_loop(
             };
             if conn.alpn() == PAIR_ALPN {
                 let _ = pair_tx.send(conn).await;
+                return;
+            }
+            if conn.alpn() == PHONE_ALPN {
+                register(&registry, &conn);
+                if phone_tx.try_send(conn.clone()).is_err() {
+                    conn.close(close_code::NOT_ALLOWED, b"no phones here");
+                }
                 return;
             }
             let peer = conn.remote_id().fmt_short().to_string();
@@ -544,7 +567,12 @@ async fn revocation_loop(allow: AllowList, registry: Registry) {
             let Some(conn) = weak.upgrade() else {
                 return false;
             };
-            if allow.contains(peer) {
+            let allowed = if conn.alpn() == PHONE_ALPN {
+                allow.phone_gateway(peer).is_some()
+            } else {
+                allow.contains(peer)
+            };
+            if allowed {
                 true
             } else {
                 tracing::info!(peer = %peer.fmt_short(), "device revoked; closing its connection");

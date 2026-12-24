@@ -19,8 +19,9 @@
 //! - `POST /v1/app/mkdir` [`PathBody`] → 201
 //! - `POST /v1/app/rename` [`RenameBody`] → 204 (409 if the name is taken)
 //! - `POST /v1/app/trash` [`PathBody`] → 204: to the computer's Trash
-//! - `GET /v1/app/routes` → [`Routes`]: how to reach computers on the home
-//!   network instead of through the server (ADR 0077). Gateways only.
+//! - `GET /v1/app/routes[?key=…]` → [`Routes`]: how to reach computers on the
+//!   home network instead of through the server (ADR 0077) and, for the key
+//!   the app connects with (hex), from anywhere (ADR 0095). Gateways only.
 //! - `POST /v1/logout` → 204: signs the phone out (revokes its gateway)
 //!
 //! The calls that change files answer 403 when the computer lets this phone
@@ -214,6 +215,24 @@ pub struct Route {
     pub ca: String,
     /// Bearer token for this computer.
     pub token: String,
+    /// The way from other networks, if the app gave its key and the computer
+    /// offers it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub far: Option<FarRoute>,
+}
+
+/// Where the phone dials a computer from any network, with
+/// [`hopdir_proto::PHONE_ALPN`] (ADR 0095). The same phone server answers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FarRoute {
+    /// The computer's public key (hex).
+    pub node: String,
+    /// The relay both meet at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<String>,
+    /// Its known addresses, with ports.
+    #[serde(default)]
+    pub addresses: Vec<String>,
 }
 
 /// A folder's entries.

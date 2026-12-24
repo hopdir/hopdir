@@ -96,6 +96,8 @@ impl MessageKind {
     // The phone's home network route (ADR 0077).
     /// How to reach this computer on its local network, for a phone.
     pub const HOME_ROUTE: Self = Self(0x010D);
+    /// How a phone reaches this computer from anywhere (ADR 0095).
+    pub const PHONE_ROUTE: Self = Self(0x010E);
 
     // Media (ADR 0070). Bodies in `crate::media`.
     /// What a video contains, and the subtitle files next to it.
@@ -173,6 +175,7 @@ impl MessageKind {
             Self::DEVICE_NAME => "device-name",
             Self::ACCESS => "access",
             Self::HOME_ROUTE => "home-route",
+            Self::PHONE_ROUTE => "phone-route",
             Self::MEDIA_PROBE => "media-probe",
             Self::MEDIA_OPEN => "media-open",
             Self::MEDIA_FETCH => "media-fetch",
