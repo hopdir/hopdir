@@ -59,6 +59,7 @@ async fn connect_ping_and_direct_path() {
         "{:?}",
         ca.describe_paths()
     );
+    assert!(ca.same_network(), "{:?}", ca.describe_paths());
 }
 
 #[tokio::test]

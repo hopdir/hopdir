@@ -802,6 +802,10 @@ pub struct DeviceInfo {
     pub online: bool,
     /// `direct`, `relay` or `none`.
     pub path: String,
+    /// The direct path stays on a network both devices are on. Absent from
+    /// older daemons.
+    #[serde(default)]
+    pub same_network: bool,
     /// Round trip in milliseconds, if online.
     pub rtt_ms: Option<f64>,
     /// Why it could not be reached, if known.

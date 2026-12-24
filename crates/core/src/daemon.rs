@@ -1417,6 +1417,7 @@ impl Daemon {
                     key: d.key,
                     online: false,
                     path: PathKind::None,
+                    same_network: false,
                     rtt: None,
                     last_error: Some("paused".to_owned()),
                 };
@@ -1709,6 +1710,7 @@ fn device_info(s: &DeviceState, d: Option<&Device>, source: &str) -> DeviceInfo 
             PathKind::None => "none",
         }
         .to_owned(),
+        same_network: s.same_network,
         rtt_ms: s.rtt.map(|r| r.as_secs_f64() * 1e3),
         last_error: s.last_error.clone(),
         source: source.to_owned(),

@@ -20,12 +20,20 @@ pub fn headline(s: &Status) -> String {
     }
 }
 
-/// A device's state: `online, direct, 1.2 ms` or `offline (reason)`.
+/// A device's state: `online, same network, 1.2 ms`, `online, direct, …`
+/// (over the internet), `online, via server, …` (through the relay) or
+/// `offline (reason)`. The words are those of the phone app.
 pub fn device_state(d: &DeviceInfo) -> String {
     if d.online {
         format!(
             "online, {}{}",
-            d.path,
+            if d.same_network {
+                "same network"
+            } else if d.path == "relay" {
+                "via server"
+            } else {
+                &d.path
+            },
             d.rtt_ms.map(|r| format!(", {r:.1} ms")).unwrap_or_default()
         )
     } else {
@@ -66,6 +74,7 @@ mod tests {
             addrs: vec![],
             online,
             path: if online { "direct" } else { "none" }.into(),
+            same_network: false,
             rtt_ms: online.then_some(1.25),
             last_error: (!online).then(|| "timed out".into()),
             source: "manual".into(),
@@ -107,6 +116,16 @@ mod tests {
         s.paused = true;
         assert_eq!(headline(&s), "paused");
         assert_eq!(device_state(&device(true)), "online, direct, 1.2 ms");
+        let near = DeviceInfo {
+            same_network: true,
+            ..device(true)
+        };
+        assert_eq!(device_state(&near), "online, same network, 1.2 ms");
+        let relayed = DeviceInfo {
+            path: "relay".into(),
+            ..device(true)
+        };
+        assert_eq!(device_state(&relayed), "online, via server, 1.2 ms");
         assert_eq!(device_state(&device(false)), "offline (timed out)");
         assert_eq!(human_size(512), "512 B");
         assert_eq!(human_size(3 << 29), "1.5 GiB");

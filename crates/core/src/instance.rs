@@ -177,6 +177,8 @@ pub struct DeviceState {
     pub online: bool,
     /// How the connection runs, if online.
     pub path: PathKind,
+    /// Directly, over a network both are on.
+    pub same_network: bool,
     /// Round trip of the path in use, if online.
     pub rtt: Option<Duration>,
     /// Why the last attempt to reach it failed, if it did.
@@ -465,6 +467,7 @@ impl Instance {
                     path: conn
                         .as_ref()
                         .map_or(PathKind::None, PeerConnection::path_kind),
+                    same_network: conn.as_ref().is_some_and(PeerConnection::same_network),
                     rtt: conn.as_ref().and_then(PeerConnection::rtt),
                     last_error,
                 }

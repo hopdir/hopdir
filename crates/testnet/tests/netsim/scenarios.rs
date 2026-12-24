@@ -146,6 +146,7 @@ async fn lan_direct_via_mdns() -> Result<String> {
             );
             let ip = direct_ip(&c);
             ensure!(ip == Some(IpAddr::V4(b_ip)), "direct path to {ip:?}, expected b's LAN address {b_ip}");
+            ensure!(c.same_network(), "not told as the same network: {:?}", c.describe_paths());
             Ok(format!(
                 "found by mDNS and connected in {connected:.2?}; direct path to {b_ip}; ping {rtt:.1?}"
             ))
