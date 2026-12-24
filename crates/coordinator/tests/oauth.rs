@@ -155,8 +155,8 @@ async fn oidc_and_github_sign_in() {
         client_id = "gh-client"
         client_secret = "gh-secret"
         [[sign_in.oidc]]
-        id = "mock"
-        label = "Mock"
+        id = "google"
+        label = "Google"
         issuer = "{issuer}"
         client_id = "client-1"
         client_secret = "s3cret"
@@ -188,7 +188,7 @@ async fn oidc_and_github_sign_in() {
         }
     };
 
-    let page = signin("mock").await;
+    let page = signin("google").await;
     assert!(
         page.0.is_success()
             && page
@@ -208,15 +208,47 @@ async fn oidc_and_github_sign_in() {
     let page = signin("github").await;
     assert!(page.1.contains("gh@example.com"));
 
+    // The apps' Google button (ADR 0097): the approval page goes straight to
+    // Google and comes back signed in, still asking for approval.
+    let browser = reqwest::Client::builder()
+        .cookie_store(true)
+        .build()
+        .unwrap();
+    let r = browser
+        .get(format!("{base}/activate?code=ABCD-EFGH&via=google"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.url().path(), "/activate");
+    assert_eq!(r.url().query(), Some("code=ABCD-EFGH"));
+    let text = r.text().await.unwrap();
+    assert!(
+        text.contains("Signed in as <!--email_off-->oidc@example.com<!--/email_off-->"),
+        "{text}"
+    );
+    // A method this server does not offer: its own sign-in page, which has
+    // the Google button.
+    for via in ["apple", "unknown", "//evil.example"] {
+        let r = reqwest::get(format!("{base}/activate?code=ABCD-EFGH&via={via}"))
+            .await
+            .unwrap();
+        assert_eq!(r.url().path(), "/signin", "{via}");
+        let text = r.text().await.unwrap();
+        assert!(
+            text.contains("href='/auth/google/start?") && text.contains("Continue with Google"),
+            "{text}"
+        );
+    }
+
     // Unverified e-mail addresses are refused by both.
     *m.email_verified.lock().unwrap() = false;
-    let page = signin("mock").await;
+    let page = signin("google").await;
     assert_eq!(page.0, 401, "{page:?}");
     let page = signin("github").await;
     assert_eq!(page.0, 401, "{page:?}");
 
     // A callback with an unknown state is refused.
-    let r = reqwest::get(format!("{base}/auth/mock/callback?code=x&state=forged"))
+    let r = reqwest::get(format!("{base}/auth/google/callback?code=x&state=forged"))
         .await
         .unwrap();
     assert_eq!(r.status(), 400);

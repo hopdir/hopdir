@@ -87,6 +87,19 @@ Enable any of these in `hopdir-server.toml`, then run `docker compose restart ho
 
 An account is identified by its e-mail address, so the same person signing in by any method gets the same account. OIDC and GitHub accounts must have a verified e-mail.
 
+For Google, in the Google Cloud Console (Google Auth Platform › Clients): create one client of type **Web application** with the redirect URL `https://hopdir.example.com/auth/google/callback`, and publish the app under Audience. Then:
+
+```toml
+[[sign_in.oidc]]
+id = "google"          # the apps' Google button asks for this id
+label = "Google"
+issuer = "https://accounts.google.com"
+client_id = "….apps.googleusercontent.com"
+client_secret = "env:HOPDIR_GOOGLE_SECRET"
+```
+
+The apps' Google button opens the browser straight at Google on every system, so no iOS or Android client is needed.
+
 For Apple, in the Apple Developer portal: create a Services ID (its `client_id`) with Sign in with Apple, your domain and the return URL above; and a key for Sign in with Apple (`key_id`, the `.p8` file). The apps also have an Apple button (ADR 0064): the desktop app and Android open the browser straight at Apple; the iPhone app uses Apple's own sheet and sends its token to `POST /v1/app/login/apple`. `app_ids` lists the app bundle ids whose tokens the server accepts (default `["com.hopdir.app"]`, the official app).
 
 `docker compose exec hopdir-server hopdir-server check` validates the file and the database without starting anything.

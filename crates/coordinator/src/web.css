@@ -41,6 +41,9 @@ button, .btn {
 }
 button:hover, .btn:hover { border-color: #3a4256; background: rgba(255, 255, 255, .03); }
 .btn { margin-bottom: 10px; }
+.btn.google { display: flex; align-items: center; justify-content: center; gap: 10px; background: #fff; border-color: #747775; color: #1f1f1f; }
+.btn.google:hover { background: #f2f2f2; border-color: #747775; }
+.btn.google svg { width: 18px; height: 18px; }
 button.primary {
   color: #0b0d12; border-color: transparent; background: linear-gradient(135deg, var(--violet), var(--cyan)) border-box;
   box-shadow: 0 8px 30px -8px rgba(124, 92, 255, .6);

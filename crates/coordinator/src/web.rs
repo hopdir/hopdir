@@ -61,6 +61,14 @@ const LOGO: &str = "<svg viewBox='0 0 32 32' aria-hidden=true>\
     <path d='M8.5 18.5C9.5 27 22.5 27 23.3 20.4' fill=none stroke='url(#g)' stroke-width=2.4 stroke-linecap=round />\
     <path d='M20.4 20.4L26.4 21L23.8 16.9Z' fill='#22d3ee' stroke='#22d3ee' stroke-width=.8 stroke-linejoin=round /></svg>";
 
+/// Google's "G", as its sign-in button guidelines ask for it: full colour on
+/// a white button (ADR 0097).
+const GOOGLE_LOGO: &str = "<svg viewBox='0 0 48 48' aria-hidden=true>\
+    <path fill='#EA4335' d='M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z'/>\
+    <path fill='#4285F4' d='M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z'/>\
+    <path fill='#FBBC05' d='M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z'/>\
+    <path fill='#34A853' d='M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z'/></svg>";
+
 fn page(title: &str, body: &str) -> Response {
     let html = format!(
         "<!doctype html><html lang=en><head><meta charset=utf-8>\
@@ -224,9 +232,14 @@ pub async fn signin_page(State(app): State<App>, Query(q): Query<ReturnTo>) -> R
     let rt = esc(&safe_return(q.return_to.as_deref()));
     let mut body = String::new();
     for p in &app.oidc {
+        let (class, logo) = if p.id == "google" {
+            ("'btn google'", GOOGLE_LOGO)
+        } else {
+            ("btn", "")
+        };
         let _ = write!(
             body,
-            "<a class=btn href='/auth/{id}/start?return_to={r}'>Continue with {l}</a>",
+            "<a class={class} href='/auth/{id}/start?return_to={r}'>{logo}Continue with {l}</a>",
             id = esc(&p.id),
             l = esc(&p.label),
             r = urlencode(&safe_return(q.return_to.as_deref()))
@@ -472,8 +485,9 @@ pub async fn oauth_callback_post(
 #[derive(Deserialize)]
 pub struct CodeQuery {
     code: Option<String>,
-    /// `apple`: when not signed in, go straight to Apple instead of the
-    /// sign-in page (the apps' Apple button, ADR 0064).
+    /// A sign-in method's id (`apple`, `google`): when not signed in, go
+    /// straight there instead of the sign-in page (the apps' Apple and
+    /// Google buttons, ADR 0064, ADR 0097). Ignored if not offered here.
     via: Option<String>,
 }
 
@@ -487,14 +501,20 @@ pub async fn activate_page(
         Some(c) => format!("/activate?code={}", urlencode(c)),
         None => "/activate".to_owned(),
     };
-    if q.via.as_deref() == Some("apple")
-        && app.oidc.iter().any(|p| p.id == "apple")
+    // The id comes from the configuration, never from the address.
+    let via = q
+        .via
+        .as_deref()
+        .and_then(|v| app.oidc.iter().find(|p| p.id == v));
+    if let Some(p) = via
         && session(&app, &headers).await?.is_none()
     {
-        return Err(
-            Redirect::to(&format!("/auth/apple/start?return_to={}", urlencode(&here)))
-                .into_response(),
-        );
+        return Err(Redirect::to(&format!(
+            "/auth/{}/start?return_to={}",
+            p.id,
+            urlencode(&here)
+        ))
+        .into_response());
     }
     let s = require(&app, &headers, &here).await?;
     let code = q
