@@ -73,3 +73,8 @@ td .muted { display: block; }
 td.end { width: 1%; padding-left: 12px; white-space: nowrap; overflow-wrap: normal; }
 td form { margin: 0; }
 td button { width: auto; padding: 6px 12px; font-size: 14px; color: #fca5a5; }
+/* "Close this tab" and its dust (web.js). */
+button[hidden] { display: none; }
+.dust { position: fixed; inset: 0; overflow: hidden; pointer-events: none; }
+.dust > div { position: absolute; will-change: transform, opacity; }
+.gone { margin-top: 40vh; text-align: center; color: var(--muted); }

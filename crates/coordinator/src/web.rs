@@ -1,6 +1,7 @@
 //! The browser side: sign-in, approving a device by its code (`/activate`),
-//! and the account's device list with revoke buttons. Plain HTML forms, no
-//! JavaScript. Sessions are a random cookie (stored hashed);
+//! and the account's device list with revoke buttons. Plain HTML forms
+//! that work without JavaScript; only the approval page has a script
+//! (`web.js`), for its "Close this tab". Sessions are a random cookie (stored hashed);
 //! forms carry a token derived from it against cross-site requests.
 
 use std::{collections::HashMap, fmt::Write as _};
@@ -105,6 +106,33 @@ fn page(title: &str, body: &str) -> Response {
     r.headers_mut()
         .insert("referrer-policy", HeaderValue::from_static("no-referrer"));
     r
+}
+
+/// A [`page`] that also runs `web.js`, and may load nothing else: no inline
+/// script, and `data:` only for the pictures the script draws.
+fn page_with_script(title: &str, body: &str) -> Response {
+    let mut r = page(
+        title,
+        &format!("{body}<script src='/web.js' defer></script>"),
+    );
+    r.headers_mut().insert(
+        "content-security-policy",
+        HeaderValue::from_static("default-src 'none'; script-src 'self'; connect-src 'self'; img-src 'self' data:; style-src 'unsafe-inline'; form-action 'self' https:; frame-ancestors 'none'"),
+    );
+    r
+}
+
+/// `GET /web.js`. Asked for anew each time, so that a page never runs the
+/// script of an older server.
+pub async fn script() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        include_str!("web.js"),
+    )
+        .into_response()
 }
 
 fn icon(kind: &'static str, bytes: &'static [u8]) -> Response {
@@ -646,7 +674,7 @@ pub async fn activate_page(
         body,
         "<p class=foot><a href='/devices'>Your devices</a></p>"
     );
-    Ok(page("Sign in a device", &body))
+    Ok(page_with_script("Sign in a device", &body))
 }
 
 #[derive(Deserialize)]
@@ -684,11 +712,12 @@ pub async fn activate_post(
         ));
     }
     let msg = if approve {
-        "<p>Done. Your device is signing in now; you can close this page.</p>"
+        "<p>Done. Your device is signing in now; you can close this page.</p>\
+         <button type=button class=primary id=close hidden>Close this tab</button>"
     } else {
         "<p>The device was refused.</p>"
     };
-    Ok(page(
+    Ok(page_with_script(
         if approve {
             "Device approved"
         } else {

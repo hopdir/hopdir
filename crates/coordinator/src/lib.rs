@@ -250,6 +250,7 @@ impl App {
             .route("/favicon.ico", get(web::favicon_ico))
             .route("/favicon.svg", get(web::favicon_svg))
             .route("/apple-touch-icon.png", get(web::touch_icon))
+            .route("/web.js", get(web::script))
             .route("/signin", get(web::signin_page))
             .route("/signin/local", post(web::signin_local))
             .route("/signin/email", post(web::signin_email))

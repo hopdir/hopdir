@@ -159,6 +159,22 @@ async fn sign_in(c: &Coordinator, browser: &reqwest::Client, name: &str) -> Devi
         .await
         .unwrap();
     assert!(r.status().is_success());
+    // The button that closes the tab, and leave to run its script.
+    let policy = r.headers()["content-security-policy"].to_str().unwrap();
+    assert!(policy.contains("script-src 'self';"), "{policy}");
+    let page = r.text().await.unwrap();
+    assert!(page.contains("Close this tab"), "{page}");
+    assert!(page.contains("<script src='/web.js'"), "{page}");
+    let script = http
+        .get(format!("{}/web.js", base(c)))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(script.status(), 200);
+    assert_eq!(
+        script.headers()["content-type"],
+        "text/javascript; charset=utf-8"
+    );
 
     let LoginPollResult::Approved {
         device_token,
