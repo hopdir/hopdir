@@ -8,10 +8,10 @@
 //! logic of Hopdir's own: who the computers are comes from the app, and the
 //! computer checks every request as on its home network.
 //!
-//! **Only direct connections are used.** The relay introduces the two and
-//! nothing more: if they find no direct path in time, or lose it later, the
-//! link closes and the app goes on through the server, which is faster than
-//! the relay.
+//! The connection starts through the relay and moves to a direct path as soon
+//! as there is one. Without one it stays on the relay (ADR 0105): that is
+//! slower, but the relay carries only encrypted packets, while the server the
+//! app would use instead can read what it forwards.
 //!
 //! [`ffi`] is the C interface for the apps' native module.
 
@@ -39,12 +39,6 @@ use tokio::{
 
 /// How long reaching a computer may take, through the relay or directly.
 const CONNECT: Duration = Duration::from_secs(8);
-/// How long the two then have to find a direct path.
-const FIND_DIRECT: Duration = Duration::from_secs(6);
-/// How long a link may be without its direct path before it closes.
-const LOST_DIRECT: Duration = Duration::from_secs(5);
-/// How often the path is looked at.
-const LOOK: Duration = Duration::from_millis(100);
 /// Silence after which the computer counts as gone.
 const IDLE: Duration = Duration::from_secs(8);
 const KEEP_ALIVE: Duration = Duration::from_secs(2);
@@ -58,8 +52,6 @@ pub enum LinkError {
     Local(String),
     /// The computer did not answer.
     Connect(String),
-    /// It answered, but only through the relay.
-    NotDirect,
 }
 
 impl fmt::Display for LinkError {
@@ -68,7 +60,6 @@ impl fmt::Display for LinkError {
             Self::Route(what) => write!(f, "the computer's {what} is not valid"),
             Self::Local(e) => write!(f, "cannot start networking: {e}"),
             Self::Connect(e) => write!(f, "the computer did not answer: {e}"),
-            Self::NotDirect => write!(f, "no direct path to the computer"),
         }
     }
 }
@@ -109,8 +100,16 @@ impl Computer {
 pub struct Links {
     key: SecretKey,
     roots: CaTlsConfig,
+    relay_only: bool,
     endpoint: OnceCell<Endpoint>,
-    open: Arc<Mutex<HashMap<u16, AbortHandle>>>,
+    open: Open,
+}
+
+/// An open link, by its local port in [`Links`].
+#[derive(Debug)]
+struct Link {
+    task: AbortHandle,
+    conn: Connection,
 }
 
 impl Default for Links {
@@ -132,9 +131,18 @@ impl Links {
         Self {
             key: SecretKey::generate(),
             roots,
+            relay_only: false,
             endpoint: OnceCell::new(),
             open: Arc::default(),
         }
+    }
+
+    /// Never takes a direct path, as on a network that blocks UDP. For tests
+    /// and measurements; call it before the first [`Self::open`].
+    #[must_use]
+    pub fn relay_only(mut self) -> Self {
+        self.relay_only = true;
+        self
     }
 
     /// The public key computers will see (hex).
@@ -154,11 +162,15 @@ impl Links {
                     .max_idle_timeout(Some(idle))
                     .build();
                 // `Minimal`: no third-party relay or DNS (ADR 0018).
-                Endpoint::builder(presets::Minimal)
+                let mut builder = Endpoint::builder(presets::Minimal)
                     .secret_key(self.key.clone())
                     .transport_config(transport)
                     .relay_mode(RelayMode::Custom(RelayMap::empty()))
-                    .ca_tls_config(self.roots.clone())
+                    .ca_tls_config(self.roots.clone());
+                if self.relay_only {
+                    builder = builder.clear_ip_transports();
+                }
+                builder
                     .bind()
                     .await
                     .map_err(|e| LinkError::Local(e.to_string()))
@@ -167,7 +179,7 @@ impl Links {
     }
 
     /// Connects to `computer` and answers with the port on 127.0.0.1 that
-    /// leads to its phone server, once there is a direct path.
+    /// leads to its phone server.
     pub async fn open(&self, computer: Computer) -> Result<u16, LinkError> {
         let endpoint = self.endpoint().await?;
         for url in computer.addr.relay_urls() {
@@ -179,11 +191,6 @@ impl Links {
             .await
             .map_err(|_| LinkError::Connect("timed out".into()))?
             .map_err(|e| LinkError::Connect(e.to_string()))?;
-        if !direct_within(&conn, FIND_DIRECT).await {
-            let why = conn.close_reason();
-            conn.close(0u32.into(), b"not direct");
-            return Err(why.map_or(LinkError::NotDirect, |e| LinkError::Connect(e.to_string())));
-        }
         let local = |e: std::io::Error| LinkError::Local(e.to_string());
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
@@ -191,20 +198,31 @@ impl Links {
         let port = listener.local_addr().map_err(local)?.port();
         let mut links = lock(&self.open);
         let forget = Forget(Arc::clone(&self.open), port);
-        let task = tokio::spawn(async move {
-            let _forget = forget;
-            carry(listener, conn).await;
+        let task = tokio::spawn({
+            let conn = conn.clone();
+            async move {
+                let _forget = forget;
+                carry(listener, conn).await;
+            }
         });
-        links.insert(port, task.abort_handle());
+        let task = task.abort_handle();
+        links.insert(port, Link { task, conn });
         Ok(port)
     }
 
     /// Closes the link at `port`, with everything on it.
     pub fn close(&self, port: u16) {
-        let task = lock(&self.open).remove(&port);
-        if let Some(t) = task {
-            t.abort();
+        let link = lock(&self.open).remove(&port);
+        if let Some(l) = link {
+            l.task.abort();
         }
+    }
+
+    /// Whether the link at `port` runs on a direct path now, and not through
+    /// the relay; `None` if there is no such link.
+    pub fn is_direct(&self, port: u16) -> Option<bool> {
+        let conn = lock(&self.open).get(&port)?.conn.clone();
+        Some(conn.paths().iter().any(|p| p.is_selected() && p.is_ip()))
     }
 
     /// The device may be on another network, or was asleep.
@@ -215,9 +233,9 @@ impl Links {
     }
 }
 
-type Open = Arc<Mutex<HashMap<u16, AbortHandle>>>;
+type Open = Arc<Mutex<HashMap<u16, Link>>>;
 
-fn lock(open: &Open) -> std::sync::MutexGuard<'_, HashMap<u16, AbortHandle>> {
+fn lock(open: &Open) -> std::sync::MutexGuard<'_, HashMap<u16, Link>> {
     open.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -231,33 +249,6 @@ impl Drop for Forget {
     }
 }
 
-fn is_direct(conn: &Connection) -> bool {
-    conn.paths().iter().any(|p| p.is_selected() && p.is_ip())
-}
-
-async fn direct_within(conn: &Connection, wait: Duration) -> bool {
-    let found = async {
-        while !is_direct(conn) {
-            tokio::select! {
-                _ = conn.closed() => return false,
-                () = tokio::time::sleep(LOOK) => {}
-            }
-        }
-        true
-    };
-    tokio::time::timeout(wait, found).await.unwrap_or(false)
-}
-
-/// Resolves when `conn` has been without a direct path for [`LOST_DIRECT`].
-async fn direct_lost(conn: &Connection) {
-    loop {
-        tokio::time::sleep(LOOK * 5).await;
-        if !is_direct(conn) && !direct_within(conn, LOST_DIRECT).await {
-            return;
-        }
-    }
-}
-
 /// Closes a connection when its link ends, also when that is aborted.
 struct CloseOnDrop(Connection);
 
@@ -267,21 +258,14 @@ impl Drop for CloseOnDrop {
     }
 }
 
-/// Carries every local connection until the direct path or the computer is
-/// gone. The port closes with it, so the app notices at once.
+/// Carries every local connection until the computer is gone. The port closes with it, so the app notices at once.
 async fn carry(listener: TcpListener, conn: Connection) {
     let conn = CloseOnDrop(conn);
     // Ends with this function.
     let mut streams = JoinSet::new();
-    let lost = direct_lost(&conn.0);
-    tokio::pin!(lost);
     loop {
         tokio::select! {
             _ = conn.0.closed() => return,
-            () = &mut lost => {
-                tracing::info!("the direct path was lost");
-                return;
-            }
             Some(_) = streams.join_next() => {}
             accepted = listener.accept() => match accepted {
                 Ok((tcp, _)) => {

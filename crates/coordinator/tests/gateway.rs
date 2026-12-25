@@ -22,10 +22,15 @@ use serde_json::json;
 const EMAIL: &str = "owner@example.com";
 
 async fn coordinator(dir: &Path) -> Coordinator {
+    coordinator_with(dir, "").await
+}
+
+/// With more sections in its configuration.
+async fn coordinator_with(dir: &Path, more: &str) -> Coordinator {
     let db = format!("sqlite://{}?mode=rwc", dir.join("coord.db").display());
     let config = Config::parse(&format!(
         "public_url = \"http://127.0.0.1\"\nlisten = \"127.0.0.1:0\"\ndatabase = '{db}'\n\
-         [sign_in]\nlocal = true\n[gateway]\ndir = '{}'\nidle_s = 2\n",
+         [sign_in]\nlocal = true\n[gateway]\ndir = '{}'\nidle_s = 2\n{more}",
         dir.join("gateway").display()
     ))
     .unwrap();
@@ -599,6 +604,7 @@ async fn a_phone_changes_files_and_finds_the_way_home() {
         .unwrap()
     };
     let port = links.open(there()).await.unwrap();
+    assert_eq!(links.is_direct(port), Some(true));
     let anywhere = Phone {
         http: reqwest::Client::builder().no_proxy().build().unwrap(),
         base: format!("http://127.0.0.1:{port}"),
@@ -673,6 +679,77 @@ async fn a_phone_changes_files_and_finds_the_way_home() {
     .await;
     pc.shutdown().await;
     coord.shutdown().await;
+}
+
+/// A phone on a network that blocks UDP: its files come through the relay,
+/// which cannot read them, and not through the server (ADR 0105).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_phone_without_a_direct_path_uses_the_relay() {
+    #[allow(deprecated)] // ring, as in iroh; see hopdir_coordinator::tls_provider.
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let dirs = tempfile::tempdir().unwrap();
+    let coord = coordinator_with(dirs.path(), &relay_section()).await;
+    let folder = dirs.path().join("Docs");
+    std::fs::create_dir_all(&folder).unwrap();
+    let big: Vec<u8> = (0..(8u32 << 20) + 3).map(|i| (i % 247) as u8).collect();
+    std::fs::write(folder.join("big.bin"), &big).unwrap();
+    let pc = computer(&coord, Home::at(dirs.path().join("pc")), &folder).await;
+    let phone = phone(&coord).await;
+
+    let links = hopdir_phone_link::Links::new().relay_only();
+    let route = far_route(&phone, &links.key()).await;
+    let far = route.far.unwrap();
+    let there = hopdir_phone_link::Computer::new(
+        &far.node,
+        far.relay.as_deref(),
+        far.addresses.iter().map(String::as_str),
+    )
+    .unwrap();
+    let port = links.open(there).await.unwrap();
+    assert_eq!(links.is_direct(port), Some(false));
+    let relayed = Phone {
+        http: reqwest::Client::builder().no_proxy().build().unwrap(),
+        base: format!("http://127.0.0.1:{port}"),
+        token: route.token,
+    };
+    let file = format!("/v1/app/file?path={}", q("pc/Docs/big.bin"));
+    let g = relayed.get(&file, None).await;
+    assert!(g.status == 200 && g.body == big);
+    // Longer than the time a direct path once had to appear.
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    let g = relayed.get(&file, Some("bytes=5-9")).await;
+    assert!(g.status == 206 && g.body == big[5..10]);
+    assert_eq!(links.is_direct(port), Some(false));
+
+    links.close(port);
+    assert_eq!(links.is_direct(port), None);
+    pc.shutdown().await;
+    coord.shutdown().await;
+}
+
+/// `[relay]` on a free port of this machine.
+fn relay_section() -> String {
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = free.local_addr().unwrap();
+    format!("[relay]\nenabled = true\nhttp_bind = \"{at}\"\nurl = \"http://{at}\"\n")
+}
+
+/// How the phone's app, with `key`, reaches the one computer from anywhere,
+/// once the computer has told its relay.
+async fn far_route(phone: &Phone, key: &str) -> app::Route {
+    let call = format!("/v1/app/routes?key={key}");
+    let mut found = None;
+    until("the relay's route", Duration::from_secs(20), async || {
+        let g = phone.get(&call, None).await;
+        let routes: app::Routes = serde_json::from_slice(&g.body).unwrap_or_default();
+        found = routes.routes.into_iter().next();
+        found
+            .as_ref()
+            .and_then(|r| r.far.as_ref())
+            .is_some_and(|f| f.relay.is_some())
+    })
+    .await;
+    found.unwrap()
 }
 
 /// Videos adapted by the computer (milestone 17, ADR 0070): the phone asks

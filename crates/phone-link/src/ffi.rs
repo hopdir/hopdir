@@ -124,6 +124,13 @@ pub extern "C" fn hopdir_link_close(port: u16) {
     links().close(port);
 }
 
+/// Whether the link at the local `port` runs on a direct path now: 1 if so,
+/// 0 if it goes through the relay, -1 if there is no such link.
+#[unsafe(no_mangle)]
+pub extern "C" fn hopdir_link_is_direct(port: u16) -> i32 {
+    links().is_direct(port).map_or(-1, i32::from)
+}
+
 /// The app came to the front, or the network changed.
 #[unsafe(no_mangle)]
 pub extern "C" fn hopdir_link_network_changed() {

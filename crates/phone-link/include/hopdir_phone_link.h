@@ -25,6 +25,10 @@ void hopdir_link_open(const char *node, const char *relay, const char *addresses
 /// Closes the link at the local port, if there is one.
 void hopdir_link_close(uint16_t port);
 
+/// Whether the link at the local port runs on a direct path now: 1 if so, 0 if
+/// it goes through the relay, -1 if there is no such link.
+int32_t hopdir_link_is_direct(uint16_t port);
+
 /// The app came to the front, or the network changed.
 void hopdir_link_network_changed(void);
 

@@ -4,6 +4,7 @@ Measured on the reference setups of the project. Newest first.
 
 | Date | Milestone | Setup | Test | Result | Commit |
 |---|---|---|---|---|---|
+| 2026-12-25 | 13 | One Linux machine (4 cores), debug build; the phone's link kept on the relay, each side's TCP connection to it shaped to a rate and a delay | A 12 MiB file through the relay, three times, the last after 8 s idle | 20 Mbit/s up, 100 down, 24 ms RTT per side: 1.75–1.80 MB/s; 100/100, 24 ms: 4.3–4.8 MB/s; 100/50, 60 ms: 2.9–3.3 MB/s. Connected in 0.14–0.29 s | ADR 0105 commit |
 | 2026-12-20 | 13 | iPhone 18 Pro simulator, Release build, a local test server serving files with `Range`; 4032×3024 photos made with Apple's ImageIO (ADR 0081) | Bytes read to show a folder as a grid: large JPEG / HEIC (3.4–6.4 MB); small pictures; the same folder after a restart | 80 KB per large photo, one read (thumbnail 2.3 KB JPEG, 12–25 KB HEIC); small pictures (≤ 768 KB) read whole once; after a restart no reads for either | ADR 0081 commit |
 | 2026-12-18 | 13 | Emulated link (`wan_idle`): 50 ms RTT + up to 10 ms jitter each way, 20 Mbit/s upload, no loss; Windows, release build | Single 1 MiB reads after 30 s idle | BBR 34–56 KB/s; Cubic 1711–1924 KB/s (0.5% loss, 10 s idle: Cubic 214–481 KB/s) | ADR 0072 commit |
 | 2026-12-10 | 04 | **Mac** (M3 Pro, 12 cores, macOS 15.7), release build, two daemons over loopback, mDNS pairing | `cp` 1 GiB first copy; second copy from the cache | 52–57 MB/s (about 2.5 cores in all; per-packet bound, see plan 04); 2,605 MB/s | macOS check commit |

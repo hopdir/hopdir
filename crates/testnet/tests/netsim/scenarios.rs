@@ -27,7 +27,7 @@ pub const ALL: &[(&str, Scenario)] = &[
     ("phone_reaches_home_directly", || {
         Box::pin(phone_link(Net::Home, Net::Home))
     }),
-    ("phone_without_direct_path_is_refused", || {
+    ("phone_without_direct_path_uses_relay", || {
         Box::pin(phone_link(Net::Symmetric, Net::Symmetric))
     }),
     ("reconnect_after_cable_pulled_3s", || {
@@ -247,8 +247,8 @@ async fn nat_holepunch() -> Result<String> {
 }
 
 /// A phone app on another network than the computer (ADR 0095), knowing only
-/// its key and the relay: a link opens if hole punching works, and none does
-/// if only the relay could carry it. The computer answers with an echo here.
+/// its key and the relay: the link becomes direct if hole punching works, and
+/// stays on the relay if not (ADR 0105). The computer answers with an echo here.
 async fn phone_link(phone_net: Net, computer_net: Net) -> Result<String> {
     use hopdir_phone_link::{Computer, LinkError, Links};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -304,12 +304,21 @@ async fn phone_link(phone_net: Net, computer_net: Net) -> Result<String> {
                     r => break r,
                 }
             };
+            let port = opened?;
             let took = start.elapsed();
-            if matches!(phone_net, Net::Symmetric) {
-                ensure!(opened == Err(LinkError::NotDirect), "{opened:?}");
-                return Ok(format!("no direct path: refused after {took:.2?}"));
-            }
-            let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", opened?)).await?;
+            let way = if matches!(phone_net, Net::Symmetric) {
+                // Time enough for a direct path, if there were one.
+                tokio::time::sleep(Duration::from_secs(7)).await;
+                ensure!(links.is_direct(port) == Some(false), "not on the relay");
+                "relayed"
+            } else {
+                while links.is_direct(port) != Some(true) {
+                    ensure!(start.elapsed() < T, "no direct path");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                "direct"
+            };
+            let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
             let sent: Vec<u8> = (0..(1u32 << 20)).map(|i| (i % 251) as u8).collect();
             let (mut r, mut w) = tcp.split();
             let mut got = Vec::new();
@@ -327,7 +336,7 @@ async fn phone_link(phone_net: Net, computer_net: Net) -> Result<String> {
                 sent.len()
             );
             Ok(format!(
-                "direct link after {took:.2?}; 1 MiB there and back"
+                "link after {took:.2?}, {way}; 1 MiB there and back"
             ))
         })?
         .await??;
