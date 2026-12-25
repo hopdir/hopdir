@@ -1982,7 +1982,7 @@ dependencies = [
 
 [[package]]
 name = "hopdir-cache"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "blake3",
  "bytes",
@@ -1997,7 +1997,7 @@ dependencies = [
 
 [[package]]
 name = "hopdir-cli"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "clap",
  "hopdir-ipc",
@@ -2011,7 +2011,7 @@ dependencies = [
 
 [[package]]
 name = "hopdir-coordinator"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "argon2",
  "axum",
@@ -2049,7 +2049,7 @@ dependencies = [
 
 [[package]]
 name = "hopdir-core"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -2100,7 +2100,7 @@ dependencies = [
 
 [[package]]
 name = "hopdir-daemon"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "clap",
  "hopdir-core",
@@ -2111,7 +2111,7 @@ dependencies = [
 
 [[package]]
 name = "hopdir-ipc"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "hopdir-proto",
  "rand 0.10.4",
@@ -2125,7 +2125,7 @@ dependencies = [
 
 [[package]]
 name = "hopdir-mcp"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "hopdir-core",
  "hopdir-ipc",
@@ -2137,7 +2137,7 @@ dependencies = [
 
 [[package]]
 name = "hopdir-net"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "bytes",
  "futures-util",
@@ -2157,7 +2157,7 @@ dependencies = [
 
 [[package]]
 name = "hopdir-phone-link"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "hopdir-proto",
  "iroh",
@@ -2167,7 +2167,7 @@ dependencies = [
 
 [[package]]
 name = "hopdir-proto"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "bytes",
  "postcard",
@@ -2178,7 +2178,7 @@ dependencies = [
 
 [[package]]
 name = "hopdir-serve"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "blake3",
  "bytes",
@@ -2203,7 +2203,7 @@ dependencies = [
 
 [[package]]
 name = "hopdir-testnet"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "anyhow",
  "hopdir-core",
@@ -2224,7 +2224,7 @@ dependencies = [
 
 [[package]]
 name = "hopdir-vfs"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "bytes",
  "dokan",
