@@ -1,22 +1,44 @@
 //! The C interface (`include/hopdir_phone_link.h`), called by the Swift
-//! module of the apps. One set of links and one runtime per process.
+//! module of the apps. One set of links and one runtime per process. The links
+//! start with a key of no use; the app gives the one it keeps.
 #![allow(unsafe_code)] // C strings and a callback; each use says why it holds.
 
 use std::{
     ffi::{CStr, CString, c_char, c_void},
-    sync::OnceLock,
+    net::IpAddr,
+    sync::{Arc, OnceLock, PoisonError, RwLock},
 };
 
 use tokio::runtime::Runtime;
 
-use crate::{Computer, LinkError, Links};
+use crate::{Computer, LinkError, Links, Way};
 
-fn links() -> &'static Links {
-    static LINKS: OnceLock<Links> = OnceLock::new();
-    LINKS.get_or_init(Links::new)
+fn current() -> &'static RwLock<Arc<Links>> {
+    static LINKS: OnceLock<RwLock<Arc<Links>>> = OnceLock::new();
+    LINKS.get_or_init(|| RwLock::new(Arc::new(Links::new())))
 }
 
-fn runtime() -> Result<&'static Runtime, LinkError> {
+pub(crate) fn links() -> Arc<Links> {
+    Arc::clone(&current().read().unwrap_or_else(PoisonError::into_inner))
+}
+
+/// Uses the key `secret` from now on; false if it is not one.
+pub(crate) fn use_secret(secret: &str) -> bool {
+    let Some(new) = Links::from_secret(secret) else {
+        return false;
+    };
+    let mut slot = current().write().unwrap_or_else(PoisonError::into_inner);
+    if slot.key() != new.key() {
+        *slot = Arc::new(new);
+    }
+    true
+}
+
+fn string(s: &str) -> *mut c_char {
+    CString::new(s).unwrap_or_default().into_raw()
+}
+
+pub(crate) fn runtime() -> Result<&'static Runtime, LinkError> {
     static RUNTIME: OnceLock<Result<Runtime, String>> = OnceLock::new();
     RUNTIME
         .get_or_init(|| {
@@ -67,16 +89,54 @@ unsafe fn text(s: *const c_char) -> Option<String> {
     s.to_str().ok().map(str::to_owned)
 }
 
-/// This process's public key, hex. Free it with [`hopdir_link_free`].
+/// A new secret key, hex, for the device's secure storage. It is not in use
+/// before [`hopdir_link_use`]. Free it with [`hopdir_link_free`].
+#[unsafe(no_mangle)]
+pub extern "C" fn hopdir_link_new_secret() -> *mut c_char {
+    string(&Links::new().secret())
+}
+
+/// Uses the key `secret` from now on: 1, or 0 if it is not one. Another key
+/// than before closes every link.
+///
+/// # Safety
+/// `secret` is null or a valid C string during the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hopdir_link_use(secret: *const c_char) -> i32 {
+    // SAFETY: the caller's promise.
+    let secret = unsafe { text(secret) };
+    i32::from(secret.is_some_and(|s| use_secret(&s)))
+}
+
+/// The public key in use, hex. Free it with [`hopdir_link_free`].
 #[unsafe(no_mangle)]
 pub extern "C" fn hopdir_link_key() -> *mut c_char {
-    CString::new(links().key()).unwrap_or_default().into_raw()
+    string(&links().key())
+}
+
+/// The bearer token of requests over the links. Free it with
+/// [`hopdir_link_free`].
+#[unsafe(no_mangle)]
+pub extern "C" fn hopdir_link_token() -> *mut c_char {
+    string(links().token())
+}
+
+/// The signature of `message` with the key in use, hex. Free it with
+/// [`hopdir_link_free`].
+///
+/// # Safety
+/// `message` is null or a valid C string during the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hopdir_link_sign(message: *const c_char) -> *mut c_char {
+    // SAFETY: the caller's promise.
+    let message = unsafe { text(message) }.unwrap_or_default();
+    string(&links().sign(message.as_bytes()))
 }
 
 /// Frees a string from this library.
 ///
 /// # Safety
-/// `s` is null or came from [`hopdir_link_key`], and is not used again.
+/// `s` is null or came from this library, and is not used again.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hopdir_link_free(s: *mut c_char) {
     if !s.is_null() {
@@ -124,17 +184,52 @@ pub extern "C" fn hopdir_link_close(port: u16) {
     links().close(port);
 }
 
-/// Whether the link at the local `port` runs on a direct path now: 1 if so,
-/// 0 if it goes through the relay, -1 if there is no such link.
+/// How the link at the local `port` runs now: 0 through the relay, 1
+/// directly, 2 directly on one network, -1 if there is no such link.
 #[unsafe(no_mangle)]
-pub extern "C" fn hopdir_link_is_direct(port: u16) -> i32 {
-    links().is_direct(port).map_or(-1, i32::from)
+pub extern "C" fn hopdir_link_way(port: u16) -> i32 {
+    Way::number(links().way(port))
+}
+
+/// Serves `path` of the link at the local `port` to a TV on the network where
+/// this device has the address `on` ([`Links::share`]). The address for the
+/// player, to be completed with a name, or null if it cannot. Waits a moment
+/// for a socket, nothing more. Free it with [`hopdir_link_free`].
+///
+/// # Safety
+/// The strings are null or valid C strings during the call. Not to be called
+/// from a callback of this library.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hopdir_link_share(
+    port: u16,
+    path: *const c_char,
+    on: *const c_char,
+) -> *mut c_char {
+    // SAFETY: the caller's promise for each.
+    let (path, on) = unsafe { (text(path), text(on)) };
+    let on = on.and_then(|a| a.parse::<IpAddr>().ok());
+    let (Ok(rt), Some(path), Some(on)) = (runtime(), path, on) else {
+        return std::ptr::null_mut();
+    };
+    match rt.block_on(links().share(port, &path, on)) {
+        Ok(url) => string(&url),
+        Err(e) => {
+            tracing::info!(error = %e, "cannot share a video");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Ends the share, if there is one.
+#[unsafe(no_mangle)]
+pub extern "C" fn hopdir_link_unshare() {
+    links().unshare();
 }
 
 /// The app came to the front, or the network changed.
 #[unsafe(no_mangle)]
 pub extern "C" fn hopdir_link_network_changed() {
     if let Ok(rt) = runtime() {
-        rt.spawn(links().network_changed());
+        rt.spawn(async { links().network_changed().await });
     }
 }

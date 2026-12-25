@@ -1,34 +1,41 @@
-//! The direct way from the phone and TV apps to a computer, from any network
-//! (ADR 0095).
+//! The way from the phone and TV apps to a computer, from any network
+//! (ADR 0095, ADR 0106).
 //!
 //! The apps speak HTTP, with `fetch` and the system's video player. This
 //! listens on 127.0.0.1, which only the phone itself can reach, and carries
 //! every connection as one stream of a QUIC connection to the computer
 //! ([`hopdir_proto::PHONE_ALPN`]), whose phone server answers it. It holds no
-//! logic of Hopdir's own: who the computers are comes from the app, and the
-//! computer checks every request as on its home network.
+//! logic of Hopdir's own: who the computers are comes from the app.
 //!
-//! The connection starts through the relay and moves to a direct path as soon
-//! as there is one. Without one it stays on the relay (ADR 0105): that is
-//! slower, but the relay carries only encrypted packets, while the server the
-//! app would use instead can read what it forwards.
+//! The key that opens the computers is made here and kept by the app on the
+//! device; nobody else ever has it. The connection starts through the relay
+//! and moves to a direct path as soon as there is one. Without one it stays
+//! on the relay (ADR 0105), which carries only encrypted packets. There is no
+//! other way: nothing goes through the server.
 //!
-//! [`ffi`] is the C interface for the apps' native module.
+//! [`share`] serves one video to a TV at home, for AirPlay.
+//!
+//! [`ffi`] is the C interface for the native module on iOS and tvOS, and
+//! `android` the one for Android.
 
+#[cfg(target_os = "android")]
+pub mod android;
 pub mod ffi;
+pub mod share;
 
 use std::{
     collections::HashMap,
     fmt,
-    net::{Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
 
-use hopdir_proto::PHONE_ALPN;
+use hopdir_proto::{PHONE_ALPN, PHONE_TOKEN_LEN, on_one_network};
 use iroh::{
     Endpoint, EndpointAddr, PublicKey, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey,
-    endpoint::{Connection, QuicTransportConfig, presets},
+    TransportAddr,
+    endpoint::{Connection, LocalTransportAddr, QuicTransportConfig, presets},
     tls::CaTlsConfig,
 };
 use tokio::{
@@ -66,7 +73,7 @@ impl fmt::Display for LinkError {
 
 impl std::error::Error for LinkError {}
 
-/// Where a computer is (`hopdir_ipc::app::FarRoute`).
+/// Where a computer is (`hopdir_ipc::app::Computer`).
 #[derive(Debug, Clone)]
 pub struct Computer {
     addr: EndpointAddr,
@@ -95,10 +102,36 @@ impl Computer {
     }
 }
 
+/// How a link reaches its computer now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Way {
+    /// Through the relay, which cannot read it.
+    Relay,
+    /// Directly, over the internet.
+    Direct,
+    /// Directly, on one network.
+    SameNetwork,
+}
+
+impl Way {
+    /// As the apps get it: 0 through the relay, 1 directly, 2 directly on one
+    /// network, -1 if there is no link.
+    pub(crate) fn number(way: Option<Self>) -> i32 {
+        match way {
+            None => -1,
+            Some(Self::Relay) => 0,
+            Some(Self::Direct) => 1,
+            Some(Self::SameNetwork) => 2,
+        }
+    }
+}
+
 /// This device's side: one endpoint, and an open link per computer.
 #[derive(Debug)]
 pub struct Links {
     key: SecretKey,
+    token: String,
+    share: Mutex<Option<share::Share>>,
     roots: CaTlsConfig,
     relay_only: bool,
     endpoint: OnceCell<Endpoint>,
@@ -119,22 +152,37 @@ impl Default for Links {
 }
 
 impl Links {
-    /// With a new key: it means nothing until the app has told the server
-    /// about it, and is never stored. Networking starts with the first
+    /// With a new key, which the app keeps ([`Self::secret`]) and tells the
+    /// server the public half of. Networking starts with the first
     /// [`Self::open`].
     pub fn new() -> Self {
-        Self::with_roots(CaTlsConfig::embedded())
+        Self::with_key(SecretKey::generate())
     }
 
-    /// Like [`Self::new`], trusting `roots` for the relay's certificate.
-    pub fn with_roots(roots: CaTlsConfig) -> Self {
+    /// With the key the app kept; `None` if `secret` is not one.
+    pub fn from_secret(secret: &str) -> Option<Self> {
+        Some(Self::with_key(SecretKey::from_bytes(&unhex(secret)?)))
+    }
+
+    fn with_key(key: SecretKey) -> Self {
         Self {
-            key: SecretKey::generate(),
-            roots,
+            key,
+            // As random as a key, and as long as the token must be.
+            token: random_hex(),
+            share: Mutex::default(),
+            roots: CaTlsConfig::embedded(),
             relay_only: false,
             endpoint: OnceCell::new(),
             open: Arc::default(),
         }
+    }
+
+    /// Trusts `roots` for the relay's certificate; call it before the first
+    /// [`Self::open`].
+    #[must_use]
+    pub fn trusting(mut self, roots: CaTlsConfig) -> Self {
+        self.roots = roots;
+        self
     }
 
     /// Never takes a direct path, as on a network that blocks UDP. For tests
@@ -148,6 +196,23 @@ impl Links {
     /// The public key computers will see (hex).
     pub fn key(&self) -> String {
         self.key.public().to_string()
+    }
+
+    /// The key itself (hex), for the device's secure storage only.
+    pub fn secret(&self) -> String {
+        hex(&self.key.to_bytes())
+    }
+
+    /// Signs `message` (hex): proof to the server that the app has the key.
+    pub fn sign(&self, message: &[u8]) -> String {
+        hex(&self.key.sign(message).to_bytes())
+    }
+
+    /// The bearer token of every request over the links. It is new with every
+    /// start of the app and only the computers are told: without it, another
+    /// app on this device gets nothing from the local ports.
+    pub fn token(&self) -> &str {
+        &self.token
     }
 
     async fn endpoint(&self) -> Result<&Endpoint, LinkError> {
@@ -187,10 +252,22 @@ impl Links {
             let relay = RelayConfig::new(url.clone(), Some(Default::default()));
             endpoint.insert_relay(url.clone(), Arc::new(relay)).await;
         }
-        let conn = tokio::time::timeout(CONNECT, endpoint.connect(computer.addr, PHONE_ALPN))
+        let connect = async {
+            let conn = endpoint
+                .connect(computer.addr, PHONE_ALPN)
+                .await
+                .map_err(|e| e.to_string())?;
+            let mut s = conn.open_uni().await.map_err(|e| e.to_string())?;
+            s.write_all(self.token.as_bytes())
+                .await
+                .map_err(|e| e.to_string())?;
+            s.finish().map_err(|e| e.to_string())?;
+            Ok(conn)
+        };
+        let conn = tokio::time::timeout(CONNECT, connect)
             .await
             .map_err(|_| LinkError::Connect("timed out".into()))?
-            .map_err(|e| LinkError::Connect(e.to_string()))?;
+            .map_err(LinkError::Connect)?;
         let local = |e: std::io::Error| LinkError::Local(e.to_string());
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
@@ -218,11 +295,45 @@ impl Links {
         }
     }
 
-    /// Whether the link at `port` runs on a direct path now, and not through
-    /// the relay; `None` if there is no such link.
-    pub fn is_direct(&self, port: u16) -> Option<bool> {
+    /// How the link at `port` reaches its computer now; `None` if there is no
+    /// such link.
+    pub fn way(&self, port: u16) -> Option<Way> {
         let conn = lock(&self.open).get(&port)?.conn.clone();
-        Some(conn.paths().iter().any(|p| p.is_selected() && p.is_ip()))
+        let paths = conn.paths();
+        let Some(p) = paths.iter().find(|p| p.is_selected()) else {
+            return Some(Way::Relay);
+        };
+        let near = match p.local_addr() {
+            LocalTransportAddr::Ip(ip) => *ip,
+            _ => None,
+        };
+        Some(match p.remote_addr() {
+            TransportAddr::Ip(far) if on_one_network(far.ip(), near) => Way::SameNetwork,
+            TransportAddr::Ip(_) => Way::Direct,
+            _ => Way::Relay,
+        })
+    }
+
+    /// Serves what `path` names on the link at `port` to a TV on the network
+    /// where this device is `on`, and answers with the address for the
+    /// player. Ends the share before it. See [`share`].
+    pub async fn share(&self, port: u16, path: &str, on: IpAddr) -> Result<String, LinkError> {
+        if !lock(&self.open).contains_key(&port) {
+            return Err(LinkError::Connect("the connection has ended".into()));
+        }
+        self.unshare();
+        let s = share::Share::start(port, path, &self.token, on).await?;
+        let url = s.url().to_owned();
+        *self.share.lock().unwrap_or_else(PoisonError::into_inner) = Some(s);
+        Ok(url)
+    }
+
+    /// Ends the share, if there is one.
+    pub fn unshare(&self) {
+        self.share
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
     }
 
     /// The device may be on another network, or was asleep.
@@ -231,6 +342,41 @@ impl Links {
             e.network_change().await;
         }
     }
+}
+
+impl Drop for Links {
+    fn drop(&mut self) {
+        // With another key, or none, nothing of this one stays open.
+        for (_, l) in lock(&self.open).drain() {
+            l.task.abort();
+        }
+    }
+}
+
+/// 32 random bytes, hex.
+fn random_hex() -> String {
+    hex(&SecretKey::generate().to_bytes())
+}
+
+const _: () = assert!(PHONE_TOKEN_LEN == 64, "the token is 32 bytes, hex");
+
+fn hex(bytes: &[u8]) -> String {
+    use fmt::Write as _;
+    bytes.iter().fold(String::new(), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
+}
+
+fn unhex(s: &str) -> Option<[u8; 32]> {
+    if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut out = [0; 32];
+    for (o, i) in out.iter_mut().zip((0..64).step_by(2)) {
+        *o = u8::from_str_radix(&s[i..i + 2], 16).ok()?;
+    }
+    Some(out)
 }
 
 type Open = Arc<Mutex<HashMap<u16, Link>>>;

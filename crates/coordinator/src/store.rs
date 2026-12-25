@@ -77,14 +77,15 @@ pub struct Device {
     pub last_seen_at: Option<i64>,
     /// When it was revoked.
     pub revoked_at: Option<i64>,
-    /// `device`, or `gateway` for a phone's gateway (ADR 0035).
+    /// `device` for a computer, `phone` for a phone or a TV (ADR 0106), or
+    /// `gateway` for a phone whose app has not been updated since.
     pub kind: String,
 }
 
 impl Device {
-    /// Whether this is a phone's gateway on this server.
-    pub fn is_gateway(&self) -> bool {
-        self.kind == "gateway"
+    /// Whether this is a computer, and not a phone or a TV.
+    pub fn is_computer(&self) -> bool {
+        self.kind == "device"
     }
 }
 
@@ -564,6 +565,15 @@ impl Store {
         on_pool!(self, p => sqlx::query("DELETE FROM device_tokens WHERE device_id = $1")
             .bind(id).execute(p).await?.rows_affected());
         Ok(n == 1)
+    }
+
+    /// Makes `public_key` the key of the phone `id`.
+    pub async fn set_phone_key(&self, id: &str, public_key: &str) -> Result<()> {
+        on_pool!(self, p => sqlx::query(
+            "UPDATE devices SET public_key = $1, kind = 'phone' \
+             WHERE id = $2 AND kind <> 'device' AND revoked_at IS NULL")
+            .bind(public_key).bind(id).execute(p).await?.rows_affected());
+        Ok(())
     }
 
     /// Records contact with a device.

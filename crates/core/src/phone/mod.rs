@@ -1,5 +1,5 @@
 //! The phone's home-network route (ADR 0037): an HTTPS server in the
-//! daemon that answers the same app API as the server's gateway
+//! daemon that answers the app API
 //! (`hopdir_ipc::app`), for phones paired with a one-time code.
 //!
 //! - It answers private, link-local and loopback addresses only.
@@ -8,27 +8,25 @@
 //! - During the 10-minute pairing window only, plain HTTP on the next port
 //!   serves that authority's certificate.
 //! - It runs while a phone is paired or a window is open, or while a phone
-//!   signed in to the account may use it: its gateway asked for an address
-//!   and a token (ADR 0077). Such a token opens this computer's own folders
-//!   only, is never written to disk, and works while the phone is in the
-//!   account.
-//! - The account's phones also reach it from anywhere, over a QUIC
-//!   connection of their own (ADR 0095): each of its streams is one HTTP
-//!   connection here. Pairing is not offered there.
+//!   signed in to the account is connected.
+//! - The account's phones reach it over a QUIC connection of their own, from
+//!   anywhere (ADR 0095), with a key only the phone has (ADR 0106): each of
+//!   its streams is one HTTP connection here. They open this computer's own
+//!   folders only. Pairing is not offered there.
 
 pub mod link;
 pub mod store;
 pub mod tls;
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::BTreeSet,
     convert::Infallible,
     io,
     net::{IpAddr, SocketAddr},
     path::PathBuf,
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -98,8 +96,8 @@ pub(crate) enum PhoneClient {
         /// `phone-…`.
         id: String,
     },
-    /// A phone signed in to the account, by its gateway's key.
-    Gateway(iroh::PublicKey),
+    /// A phone or a TV signed in to the account, by its own key.
+    Account(iroh::PublicKey),
 }
 
 #[derive(Debug)]
@@ -107,8 +105,8 @@ struct State {
     daemon: Weak<Daemon>,
     phones_file: PathBuf,
     phones: Mutex<Phones>,
-    /// The tokens given to the account's phone gateways (ADR 0077).
-    gateways: Mutex<HashMap<iroh::PublicKey, String>>,
+    /// Open connections of the account's phones.
+    connected: AtomicUsize,
     pairing: Mutex<Option<Pairing>>,
     authority: Authority,
     current: Arc<Current>,
@@ -123,6 +121,55 @@ struct State {
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// A phone of the account, on its own connection. The connection proves who
+/// it is; the token, which the phone's app made up, keeps other apps on that
+/// phone from using its local port.
+#[derive(Debug)]
+struct Far {
+    phone: iroh::PublicKey,
+    token: String,
+}
+
+impl Far {
+    fn client_of(&self, req: &Request<Incoming>) -> Option<PhoneClient> {
+        constant_time_eq(bearer(req)?.as_bytes(), self.token.as_bytes())
+            .then_some(PhoneClient::Account(self.phone))
+    }
+}
+
+/// What the phone's requests on `conn` will carry: the first thing it sends
+/// ([`hopdir_proto::PHONE_ALPN`]).
+async fn phone_token(conn: &iroh::endpoint::Connection) -> Option<String> {
+    let read = async {
+        let mut s = conn.accept_uni().await.ok()?;
+        s.read_to_end(hopdir_proto::PHONE_TOKEN_LEN).await.ok()
+    };
+    let token = tokio::time::timeout(Duration::from_secs(10), read)
+        .await
+        .ok()??;
+    (token.len() == hopdir_proto::PHONE_TOKEN_LEN)
+        .then(|| String::from_utf8(token).ok())
+        .flatten()
+}
+
+/// Counts one connection of a phone of the account while it lives.
+struct Connected(Weak<State>);
+
+impl Connected {
+    fn new(state: &Arc<State>) -> Self {
+        state.connected.fetch_add(1, Ordering::SeqCst);
+        Self(Arc::downgrade(state))
+    }
+}
+
+impl Drop for Connected {
+    fn drop(&mut self) {
+        if let Some(s) = self.0.upgrade() {
+            s.connected.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
 }
 
 /// The running phone server.
@@ -183,7 +230,7 @@ impl PhoneServer {
             daemon: Arc::downgrade(daemon),
             phones_file,
             phones: Mutex::new(phones),
-            gateways: Mutex::default(),
+            connected: AtomicUsize::new(0),
             pairing: Mutex::new(None),
             authority,
             current,
@@ -300,20 +347,21 @@ impl PhoneServer {
         lock(&self.state.phones).entries()
     }
 
-    /// The token of the phone behind `gateway`.
-    pub(crate) fn gateway_token(&self, gateway: iroh::PublicKey) -> String {
-        lock(&self.state.gateways)
-            .entry(gateway)
-            .or_insert_with(|| new_token("hdg_"))
-            .clone()
-    }
-
-    /// Answers the phone behind `gateway` on its own connection (ADR 0095)
-    /// until it closes.
-    pub(crate) fn serve(&self, conn: iroh::endpoint::Connection, gateway: iroh::PublicKey) {
+    /// Answers a phone of the account on its own connection until it closes.
+    pub(crate) fn serve(&self, conn: iroh::endpoint::Connection) {
         let state = Arc::downgrade(&self.state);
-        tracing::info!(phone = %conn.remote_id().fmt_short(), "phone connected");
+        // Counted from now on, so the server does not stop under it.
+        let open = Connected::new(&self.state);
         tokio::spawn(async move {
+            let _open = open;
+            let phone = conn.remote_id();
+            let Some(token) = phone_token(&conn).await else {
+                tracing::debug!(phone = %phone.fmt_short(), "a phone sent no token");
+                conn.close(hopdir_net::close_code::PROTOCOL_ERROR, b"no token");
+                return;
+            };
+            tracing::info!(phone = %phone.fmt_short(), "phone connected");
+            let far = Arc::new(Far { phone, token });
             while let Ok((send, recv)) = conn.accept_bi().await {
                 let Some(state) = state
                     .upgrade()
@@ -322,26 +370,10 @@ impl PhoneServer {
                     break;
                 };
                 let stream = tokio::io::join(recv, send);
-                tokio::spawn(serve_http(stream, state, Some(gateway)));
+                tokio::spawn(serve_http(stream, state, Some(Arc::clone(&far))));
             }
             conn.close(hopdir_net::close_code::NORMAL, b"");
         });
-    }
-
-    /// How the phone behind `gateway` reaches this computer directly.
-    pub fn home_route(&self, gateway: iroh::PublicKey) -> hopdir_proto::write::HomeRoute {
-        let token = self.gateway_token(gateway);
-        hopdir_proto::write::HomeRoute {
-            addresses: lock(&self.state.covered)
-                .0
-                .iter()
-                .filter(|ip| ip.is_ipv4() && !ip.is_loopback())
-                .map(ToString::to_string)
-                .collect(),
-            port: self.port,
-            ca: self.state.authority.der().to_vec(),
-            token,
-        }
     }
 
     /// Cuts `name` off; whether it was paired.
@@ -450,7 +482,9 @@ impl State {
 
     fn idle(&self) -> bool {
         let window = lock(&self.pairing).as_ref().is_some_and(Pairing::open);
-        !window && lock(&self.phones).phones.is_empty() && lock(&self.gateways).is_empty()
+        !window
+            && lock(&self.phones).phones.is_empty()
+            && self.connected.load(Ordering::SeqCst) == 0
     }
 
     fn stop_if_idle(&self) {
@@ -482,7 +516,6 @@ impl State {
         }
         let d = self.daemon.upgrade();
         if let Some(d) = d {
-            lock(&self.gateways).retain(|k, _| d.instance().is_client(k));
             let ips = tls::cover(local_ips(&d).await);
             let mut covered = lock(&self.covered);
             if covered.0 != ips || covered.1.elapsed() > tls::RENEW_AFTER {
@@ -532,16 +565,16 @@ async fn accept_loop(listener: TcpListener, tls: tokio_rustls::TlsAcceptor, stat
     }
 }
 
-/// Answers one HTTP connection: from the home network, or with `far` from
-/// the phone behind that gateway (ADR 0095).
+/// Answers one HTTP connection: from the home network, or with `far` one of
+/// a phone of the account.
 async fn serve_http(
     stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     state: Arc<State>,
-    far: Option<iroh::PublicKey>,
+    far: Option<Arc<Far>>,
 ) {
     let svc = service_fn(move |req| {
-        let state = Arc::clone(&state);
-        async move { Ok::<_, Infallible>(state.handle(req, far).await) }
+        let (state, far) = (Arc::clone(&state), far.clone());
+        async move { Ok::<_, Infallible>(state.handle(req, far.as_deref()).await) }
     });
     if let Err(e) = http1::Builder::new()
         .keep_alive(true)
@@ -665,7 +698,7 @@ fn path_query(req: &Request<Incoming>) -> Option<String> {
 }
 
 impl State {
-    async fn handle(&self, req: Request<Incoming>, far: Option<iroh::PublicKey>) -> Response<Body> {
+    async fn handle(&self, req: Request<Incoming>, far: Option<&Far>) -> Response<Body> {
         let path = req.uri().path().to_owned();
         // At home only: a code is not for guessing from elsewhere.
         if req.method() == Method::POST && path == "/v1/app/pair" && far.is_none() {
@@ -689,10 +722,12 @@ impl State {
                 Err(e) => media_fail(&e),
             };
         }
-        let phone = self
-            .client_of(&req)
-            // From afar, a phone shows its own token and no other.
-            .filter(|p| far.is_none_or(|g| *p == PhoneClient::Gateway(g)));
+        let phone = match far {
+            Some(f) => f.client_of(&req),
+            None => self
+                .phone_of(&req)
+                .map(|p| PhoneClient::Paired { id: p.id() }),
+        };
         let Some(phone) = phone else {
             return fail(
                 StatusCode::UNAUTHORIZED,
@@ -878,24 +913,6 @@ impl State {
 
     fn phone_of(&self, req: &Request<Incoming>) -> Option<Phone> {
         lock(&self.phones).by_token(bearer(req)?).cloned()
-    }
-
-    /// Whose token the request carries.
-    fn client_of(&self, req: &Request<Incoming>) -> Option<PhoneClient> {
-        if let Some(p) = self.phone_of(req) {
-            return Some(PhoneClient::Paired { id: p.id() });
-        }
-        let token = bearer(req)?;
-        let key = lock(&self.gateways)
-            .iter()
-            .find(|(_, t)| constant_time_eq(t.as_bytes(), token.as_bytes()))
-            .map(|(k, _)| *k)?;
-        // Signed out or removed from the account: at once, not at the next
-        // tick.
-        let d = self.daemon.upgrade()?;
-        d.instance()
-            .is_client(&key)
-            .then_some(PhoneClient::Gateway(key))
     }
 
     async fn pair(&self, req: Request<Incoming>) -> Response<Body> {

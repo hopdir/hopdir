@@ -47,14 +47,9 @@ async fn a_device_learns_its_address_beside_a_plain_http_relay() {
         bind: SocketAddr::from(([127, 0, 0, 1], 0)),
         files,
     };
-    let relay = Relay::start(
-        &relay_config(Some(quic)),
-        store,
-        BillingConfig::default(),
-        None,
-    )
-    .await
-    .unwrap();
+    let relay = Relay::start(&relay_config(Some(quic)), store, BillingConfig::default())
+        .await
+        .unwrap();
     let http = relay.http_addr().unwrap();
     let quic = relay.quic_addr().unwrap();
 
@@ -102,14 +97,9 @@ async fn a_device_learns_its_address_beside_a_plain_http_relay() {
 async fn off_by_default_and_a_missing_certificate_is_an_error() {
     let db = support::sqlite();
     let store = Store::open(&db.url).await.unwrap();
-    let relay = Relay::start(
-        &relay_config(None),
-        store.clone(),
-        BillingConfig::default(),
-        None,
-    )
-    .await
-    .unwrap();
+    let relay = Relay::start(&relay_config(None), store.clone(), BillingConfig::default())
+        .await
+        .unwrap();
     assert!(relay.http_addr().is_some());
     assert_eq!(relay.quic_addr(), None);
     relay.shutdown().await;
@@ -122,13 +112,8 @@ async fn off_by_default_and_a_missing_certificate_is_an_error() {
             key: dir.path().join("none.key"),
         },
     };
-    let e = Relay::start(
-        &relay_config(Some(quic)),
-        store,
-        BillingConfig::default(),
-        None,
-    )
-    .await
-    .unwrap_err();
+    let e = Relay::start(&relay_config(Some(quic)), store, BillingConfig::default())
+        .await
+        .unwrap_err();
     assert!(e.contains("none.pem"), "{e}");
 }

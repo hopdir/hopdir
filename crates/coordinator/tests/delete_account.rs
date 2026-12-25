@@ -114,7 +114,7 @@ struct Server {
     c: Coordinator,
     base: String,
     http: reqwest::Client,
-    dir: tempfile::TempDir,
+    _dir: tempfile::TempDir,
 }
 
 impl Server {
@@ -134,8 +134,6 @@ impl Server {
             [billing]
             enabled = true
             trial_days = 0
-            [gateway]
-            dir = '{gw}'
             [sign_in.apple]
             client_id = "com.hopdir.signin"
             team_id = "TEAM123456"
@@ -143,7 +141,6 @@ impl Server {
             private_key_file = '{p8}'
             "#,
             db = dir.path().join("c.db").display(),
-            gw = dir.path().join("gateway").display(),
             p8 = p8.display(),
         ))
         .unwrap();
@@ -157,7 +154,7 @@ impl Server {
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .unwrap(),
-            dir,
+            _dir: dir,
         }
     }
 
@@ -191,11 +188,13 @@ impl Server {
                     .unwrap()
             }
         };
+        let key = hopdir_phone_link::Links::new();
         let s = post(
             "/v1/app/login/start",
-            json!({ "name": "iPhone", "os": "ios" }),
+            json!({ "name": "iPhone", "os": "ios", "public_key": key.key() }),
         )
         .await;
+        let proof = format!("hopdir-login-v1:{}", s["challenge"].as_str().unwrap());
         let code = secret::normalize_code(s["user_code"].as_str().unwrap());
         assert!(
             self.store()
@@ -205,7 +204,7 @@ impl Server {
         );
         let r = post(
             "/v1/app/login/poll",
-            json!({ "poll_token": s["poll_token"] }),
+            json!({ "poll_token": s["poll_token"], "signature": key.sign(proof.as_bytes()) }),
         )
         .await;
         r["token"].as_str().unwrap().to_owned()
@@ -228,14 +227,6 @@ impl Server {
             .send()
             .await
             .unwrap()
-    }
-
-    /// The gateways' folders, without the one for sign-ins in progress.
-    fn gateways(&self) -> usize {
-        std::fs::read_dir(self.dir.path().join("gateway"))
-            .unwrap()
-            .filter(|e| e.as_ref().unwrap().file_name() != "pending")
-            .count()
     }
 
     /// Posts the web page's form in a browser session `cookie`.
@@ -270,7 +261,6 @@ async fn from_the_phone() {
     let other = s.account(Some("ben"), "ben@example.com").await;
     let (phone, second) = (s.phone(&id).await, s.phone(&id).await);
     let bens = s.phone(&other).await;
-    assert_eq!(s.gateways(), 3);
 
     let info: AccountInfo = s.info(&phone).await.json().await.unwrap();
     assert_eq!(
@@ -303,7 +293,6 @@ async fn from_the_phone() {
     assert_eq!(s.info(&second).await.status(), 401);
     // Ben keeps his account and his phone.
     assert_eq!(s.info(&bens).await.status(), 200);
-    assert_eq!(s.gateways(), 1, "the phones' keys are gone");
 
     // Apple out of reach, or not asked: deleted all the same, and said so.
     *m.down.lock().unwrap() = true;

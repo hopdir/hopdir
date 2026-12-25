@@ -66,13 +66,15 @@ It prints a code and a link. Open the link in any browser, sign in and approve. 
 
 ## Phones
 
-The Hopdir phone app signs in to the same server and, by default, reaches your computers **through it** (ADR 0035):
+The Hopdir phone and TV apps sign in to the same server and connect to your computers themselves, end-to-end encrypted, directly or through the relay (ADR 0106):
 
-- When you approve a phone, the server makes a key for it and adds it to your devices as "phone, through this server". It starts a small client for the phone when the phone is in use and stops it after 10 idle minutes (`[gateway] idle_s`).
-- Files the phone opens pass through the server, which forwards them without storing them. This uses the server's bandwidth, and whoever runs the server could read them while they pass, and change files on computers that give the phone full access (`hopdir access`). iPhones and Apple TVs on the same network as a computer get its files directly, without the server (ADR 0077). From other networks they connect to the computer end-to-end encrypted, directly or through the relay, which cannot read the files (ADR 0095, ADR 0105); if that fails, and for AirPlay, the server is used as described above. `[gateway] dir` (default `/data/gateway` in the example) holds only each phone's key and token.
-- **Remove** on the devices page signs the phone out and deletes its key.
-- `[gateway] enabled = false` turns the route off; phones can then use only the home network.
-- `[gateway] udp_ports = [47850, 47881]` gives the gateways fixed UDP ports, one per phone in use (ADR 0069). Allow that range for UDP in your firewall: computers then reach the gateway directly, which is much faster than through the relay. Without it the OS picks the ports and a firewall usually leaves only the relay.
+- The app makes its own key and keeps it on the phone. The server knows only the public half and tells your computers to accept it. Files and their names never pass through the server in a form it can read, and it has no call for them.
+- The server does see your e-mail address, the names of your devices, when they are online, their IP addresses and how much data goes through the relay. It also tells your computers which devices belong to the account, so keep it as safe as your sign-in.
+- Without the relay (`[relay] enabled = false`), a phone reaches a computer only where a direct connection is possible.
+- **Remove** on the devices page signs the phone out, and your computers stop accepting it.
+- `[phones] enabled = false` lets no phone sign in; phones can then use only the home network.
+
+**Updating from a version before 0.1.24:** update the server, the computers and the apps together. Older apps are told to update, and computers from 0.1.24 no longer accept the server's old keys for phones. The server deletes those keys at its first start (the folders with a `device.key` in `[gateway] dir`; the setting is needed only for that). Phones stay signed in, but give a phone full access again on each computer that had it (`hopdir access`). The UDP ports of `[gateway] udp_ports` can be closed in the firewall.
 
 ## Sign-in methods
 
@@ -157,7 +159,6 @@ The same image runs the hosted service on the OVH VPS, with these differences:
 - `activate_url = "https://hopdir.com/activate"`. The website redirects that page to `https://api.hopdir.com/activate`, keeping the `?code=` query.
 - `database = "sqlite:///var/projects/hopdir/data/hopdir.db"` for now (PostgreSQL later if needed).
 - `[relay] url = "https://relay.hopdir.com"`.
-- `[gateway] udp_ports = [47850, 47881]`, allowed in ufw: `sudo ufw allow 47850:47881/udp`.
 - Sign-in through Google (OIDC), GitHub, Apple and e-mail, with `local = false`. Until those are registered, built-in accounts (`local = true`). Apple is set up: Services ID `com.hopdir.signin` (primary App ID `com.hopdir.app`, domain `api.hopdir.com`), key "Hopdir Sign in with Apple" (`2YP659YZGW`) at `/var/projects/hopdir/apple-signin.p8`.
 - It runs without Docker: the VPS also hosts other sites behind nginx. `hopdir-server` is built on a Mac with `cargo zigbuild --release -p hopdir-coordinator --bin hopdir-server --target x86_64-unknown-linux-gnu.2.31` (the VPS has glibc 2.33) and copied to `/var/projects/hopdir`, with its config and `data/`. The systemd unit `hopdir-server` runs it, listening on `127.0.0.1` only.
 - nginx (site `hopdir`) proxies `api.hopdir.com` to `:8080` and `relay.hopdir.com` to `:3340`, with a certbot certificate for both names. `api.hopdir.com` is proxied by Cloudflare (SSL mode Full (strict); nginx takes the visitor's address from `CF-Connecting-IP`); `relay.hopdir.com` is DNS only.

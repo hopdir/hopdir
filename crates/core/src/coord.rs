@@ -11,7 +11,7 @@ use hopdir_proto::coord::{
     ApiError, ClientEvent, DeviceList, LOGIN_PROOF_PREFIX, LoginPoll, LoginPollResult, LoginStart,
     LoginStarted, ServerEvent, WELL_KNOWN_PATH, WellKnown,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio_websockets::{ClientBuilder, Message};
 
 use crate::account::Account;
@@ -267,7 +267,15 @@ const SILENCE: Duration = Duration::from_secs(10);
 /// How often this device's addresses are compared and re-sent if changed.
 const PRESENCE_EVERY: Duration = Duration::from_secs(5);
 
-fn presence_of(node: &Node) -> ClientEvent {
+/// Where this device is; nowhere while it is paused, so that the server does
+/// not send phones to it (they are told of computers by the server alone).
+fn presence_of(node: &Node, paused: bool) -> ClientEvent {
+    if paused {
+        return ClientEvent::Presence {
+            addrs: Vec::new(),
+            relay_url: None,
+        };
+    }
     let addr = node.addr();
     ClientEvent::Presence {
         addrs: addr.ip_addrs().map(ToString::to_string).collect(),
@@ -276,16 +284,17 @@ fn presence_of(node: &Node) -> ClientEvent {
 }
 
 /// Keeps the event channel open, reconnecting with backoff, until the device
-/// is revoked or `events` is dropped.
+/// is revoked or `events` is dropped. `paused` follows the user's pause.
 pub async fn sync(
     coord: Coordinator,
     token: String,
     node: Node,
+    mut paused: watch::Receiver<bool>,
     events: mpsc::UnboundedSender<SyncEvent>,
 ) {
     let mut failures = 0u32;
     loop {
-        match sync_once(&coord, &token, &node, &events).await {
+        match sync_once(&coord, &token, &node, &mut paused, &events).await {
             Ok(Done::Revoked) => {
                 let _ = events.send(SyncEvent::Revoked);
                 return;
@@ -335,6 +344,7 @@ async fn sync_once(
     coord: &Coordinator,
     token: &str,
     node: &Node,
+    paused: &mut watch::Receiver<bool>,
     events: &mpsc::UnboundedSender<SyncEvent>,
 ) -> Result<Done, String> {
     let auth =
@@ -370,7 +380,7 @@ async fn sync_once(
         }
         Err(e) => return Err(e),
     };
-    let mut sent = presence_of(node);
+    let mut sent = presence_of(node, *paused.borrow_and_update());
     let text = serde_json::to_string(&sent).map_err(|e| e.to_string())?;
     ws.send(Message::text(text))
         .await
@@ -399,8 +409,14 @@ async fn sync_once(
                     Err(e) => tracing::debug!(error = %e, "unknown coordinator event"),
                 }
             }
-            _ = ticker.tick() => {
-                let now = presence_of(node);
+            // The sender lives as long as the daemon.
+            _ = async {
+                tokio::select! {
+                    _ = ticker.tick() => {}
+                    Ok(()) = paused.changed() => {}
+                }
+            } => {
+                let now = presence_of(node, *paused.borrow());
                 if now != sent {
                     let text = serde_json::to_string(&now).map_err(|e| e.to_string())?;
                     ws.send(Message::text(text)).await.map_err(|e| e.to_string())?;

@@ -324,8 +324,6 @@ async fn phone_signs_in_with_apple_natively() {
         public_url = "http://127.0.0.1"
         listen = "127.0.0.1:0"
         database = 'sqlite://{db}?mode=rwc'
-        [gateway]
-        dir = '{gw}'
         [sign_in.apple]
         client_id = "com.hopdir.signin"
         team_id = "TEAM123456"
@@ -340,7 +338,6 @@ async fn phone_signs_in_with_apple_natively() {
         "#,
         idp = m.base,
         db = dir.path().join("c.db").display(),
-        gw = dir.path().join("gateway").display(),
         p8 = p8.display(),
     ))
     .unwrap();
@@ -355,10 +352,11 @@ async fn phone_signs_in_with_apple_natively() {
         .build()
         .unwrap();
 
+    let key = hopdir_phone_link::Links::new();
     let start = || async {
         let v: serde_json::Value = http
             .post(format!("{base}/v1/app/login/start"))
-            .json(&json!({ "name": "iPhone", "os": "ios" }))
+            .json(&json!({ "name": "iPhone", "os": "ios", "public_key": key.key() }))
             .send()
             .await
             .unwrap()
@@ -369,6 +367,7 @@ async fn phone_signs_in_with_apple_natively() {
             v["poll_token"].as_str().unwrap().to_owned(),
             v["nonce"].as_str().unwrap().to_owned(),
             v["user_code"].as_str().unwrap().to_owned(),
+            key.sign(format!("hopdir-login-v1:{}", v["challenge"].as_str().unwrap()).as_bytes()),
         )
     };
     let apple = |poll: String, token: String| {
@@ -382,11 +381,11 @@ async fn phone_signs_in_with_apple_natively() {
                 .status()
         }
     };
-    let poll = |poll: String| {
+    let poll = |poll: String, signature: String| {
         let (http, base) = (http.clone(), base.clone());
         async move {
             http.post(format!("{base}/v1/app/login/poll"))
-                .json(&json!({ "poll_token": poll }))
+                .json(&json!({ "poll_token": poll, "signature": signature }))
                 .send()
                 .await
                 .unwrap()
@@ -396,7 +395,7 @@ async fn phone_signs_in_with_apple_natively() {
         }
     };
 
-    let (p, nonce, _) = start().await;
+    let (p, nonce, _, proof) = start().await;
     assert_eq!(nonce.len(), 64, "a SHA-256 nonce comes with the code");
     // Refused: a token for another app, for another sign-in, without a
     // verified e-mail, or not signed by Apple's key.
@@ -430,14 +429,14 @@ async fn phone_signs_in_with_apple_natively() {
         .unwrap()
     };
     assert_eq!(apple(p.clone(), forged).await, 401);
-    assert_eq!(poll(p.clone()).await["status"], "pending");
+    assert_eq!(poll(p.clone(), proof.clone()).await["status"], "pending");
 
     // The right token approves it; the next poll signs the phone in.
     assert_eq!(
         apple(p.clone(), app_token(&m, "com.hopdir.app", &nonce, true)).await,
         204
     );
-    let r = poll(p.clone()).await;
+    let r = poll(p.clone(), proof.clone()).await;
     assert_eq!(r["status"], "approved", "{r}");
     assert_eq!(r["account"], "apple@example.com");
     // A sign-in is approved once; unknown ones are gone.
@@ -455,7 +454,7 @@ async fn phone_signs_in_with_apple_natively() {
     );
 
     // Desktop and Android: the approval page goes straight to Apple.
-    let (_, _, code) = start().await;
+    let (_, _, code, _) = start().await;
     let r = http
         .get(format!("{base}/activate?code={code}&via=apple"))
         .send()

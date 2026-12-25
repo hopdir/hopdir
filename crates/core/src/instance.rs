@@ -153,9 +153,6 @@ pub struct Instance {
     links: Option<Arc<Mutex<HashMap<PublicKey, PeerLink>>>>,
     /// The local block cache, if on (milestone 07).
     cache: Arc<RwLock<Option<Arc<hopdir_cache::Cache>>>>,
-    /// Phone gateways of the account: they may connect but are never
-    /// dialed or listed: the server's phone gateways (ADR 0035).
-    clients: Arc<RwLock<Vec<PublicKey>>>,
     /// This device's own name, for local access to its shares (ADR 0037).
     self_name: Arc<RwLock<Option<String>>>,
     /// The in-process session that answers local access.
@@ -260,7 +257,6 @@ impl Instance {
             inbound: Arc::default(),
             links: None,
             cache: Arc::default(),
-            clients: Arc::default(),
             self_name: Arc::default(),
             local: Arc::default(),
             names: Arc::default(),
@@ -372,14 +368,7 @@ impl Instance {
     /// (with [`Self::keep_connected`]) which links to keep. Removed devices
     /// are disconnected at once (README §11).
     pub fn set_devices(&self, book: DeviceBook) {
-        let clients = self
-            .clients
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        self.node
-            .allow()
-            .replace(book.iter().map(|d| d.key).chain(clients.iter().copied()));
+        self.node.allow().replace(book.iter().map(|d| d.key));
         for d in book.iter() {
             if !d.addrs.is_empty() {
                 self.node.add_peer_addr(d.endpoint_addr());
@@ -387,7 +376,7 @@ impl Instance {
         }
         lock(&self.conns).retain(|k, _| book.by_key(k).is_some());
         lock(&self.inbound).retain(|k, c| {
-            let keep = book.by_key(k).is_some() || clients.contains(k);
+            let keep = book.by_key(k).is_some();
             if !keep {
                 c.close();
             }
@@ -406,23 +395,15 @@ impl Instance {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = book;
     }
 
-    /// Replaces the phone gateways that may connect besides the known
-    /// devices (the account's phone gateways). They are not dialed, not
-    /// listed and not browsed.
-    pub fn set_clients(&self, keys: Vec<PublicKey>) {
-        *self
-            .clients
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = keys;
-        self.set_devices(self.devices_as_set());
+    /// Replaces the account's phones and TVs (ADR 0106). They reach the phone
+    /// server and nothing else, and are not dialed or listed.
+    pub fn set_phones(&self, keys: Vec<PublicKey>) {
+        self.node.allow().set_phones(keys);
     }
 
-    /// Whether `key` may connect as a phone's gateway now.
-    pub fn is_client(&self, key: &PublicKey) -> bool {
-        self.clients
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains(key)
+    /// Whether `key` is a phone of the account now.
+    pub fn is_phone(&self, key: &PublicKey) -> bool {
+        self.node.allow().is_phone(key)
     }
 
     /// Whether `device` lets this one change files on it, as far as known

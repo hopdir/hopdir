@@ -296,7 +296,13 @@ pub(crate) async fn approve(
     }))
 }
 
-fn verify_proof(public_key: &str, challenge: &str, signature: &str) -> bool {
+/// Whether the device with `public_key` signed `challenge` to sign in.
+pub(crate) fn verify_proof(public_key: &str, challenge: &str, signature: &str) -> bool {
+    verify(public_key, LOGIN_PROOF_PREFIX, challenge, signature)
+}
+
+/// Whether `signature` (hex) is `public_key`'s over `prefix || text`.
+pub(crate) fn verify(public_key: &str, prefix: &[u8], text: &str, signature: &str) -> bool {
     let Ok(key) = public_key.parse::<PublicKey>() else {
         return false;
     };
@@ -306,8 +312,8 @@ fn verify_proof(public_key: &str, challenge: &str, signature: &str) -> bool {
     let Ok(bytes) = <[u8; 64]>::try_from(bytes.as_slice()) else {
         return false;
     };
-    let mut msg = LOGIN_PROOF_PREFIX.to_vec();
-    msg.extend_from_slice(challenge.as_bytes());
+    let mut msg = prefix.to_vec();
+    msg.extend_from_slice(text.as_bytes());
     key.verify(&msg, &Signature::from_bytes(&bytes)).is_ok()
 }
 
@@ -347,15 +353,21 @@ pub async fn login_poll(
     Ok(Json(r))
 }
 
-/// The device a bearer token belongs to.
-pub async fn device_from(app: &App, headers: &HeaderMap) -> ApiResult<Device> {
-    let token = headers
+/// The bearer token of a request.
+pub(crate) fn bearer(headers: &HeaderMap) -> ApiResult<&str> {
+    headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
-        .ok_or_else(|| Fail::new(StatusCode::UNAUTHORIZED, "missing device token"))?;
+        .map(str::trim)
+        .ok_or_else(|| Fail::new(StatusCode::UNAUTHORIZED, "missing device token"))
+}
+
+/// The device a bearer token belongs to.
+pub async fn device_from(app: &App, headers: &HeaderMap) -> ApiResult<Device> {
+    let token = bearer(headers)?;
     app.store
-        .device_for_token(&secret::hash(token.trim()), now())
+        .device_for_token(&secret::hash(token), now())
         .await?
         .ok_or_else(|| {
             Fail::new(
@@ -376,7 +388,7 @@ pub async fn paid_device_from(app: &App, headers: &HeaderMap) -> ApiResult<Devic
     Ok(d)
 }
 
-async fn list_for(app: &App, d: &Device) -> ApiResult<DeviceList> {
+pub(crate) async fn list_for(app: &App, d: &Device) -> ApiResult<DeviceList> {
     let email = app
         .store
         .account(&d.account_id)
@@ -406,11 +418,6 @@ pub async fn revoke(app: &App, account_id: &str, device_id: &str) -> ApiResult<(
     app.store.revoke_device(&target.id, now()).await?;
     tracing::info!(device = %target.id, name = %target.name, "device revoked");
     app.presence.revoke(account_id, &target.id).await?;
-    if target.is_gateway()
-        && let Some(g) = &app.gateway
-    {
-        g.forget(&target.id).await;
-    }
     Ok(())
 }
 
@@ -464,24 +471,11 @@ pub(crate) async fn delete_account(
     grant: Option<auth::Grant>,
 ) -> ApiResult<bool> {
     let apple = apple_of(app, account_id).await?;
-    let phones: Vec<String> = app
-        .store
-        .devices(account_id)
-        .await?
-        .into_iter()
-        .filter(Device::is_gateway)
-        .map(|d| d.id)
-        .collect();
     if !app.store.delete_account(account_id).await? {
         return Err(Fail::new(StatusCode::NOT_FOUND, "no such account"));
     }
     tracing::info!(account = account_id, "account deleted");
     app.presence.revoke_account(account_id);
-    if let Some(g) = &app.gateway {
-        for id in &phones {
-            g.forget(id).await;
-        }
-    }
     let Some(apple) = apple else {
         return Ok(false);
     };

@@ -640,16 +640,15 @@ pub async fn activate_page(
                 name = esc(&l.name),
                 os = esc(os_name(&l.os)),
                 key = esc(l.device_public_key.get(..16).unwrap_or("")),
-                // Phones and TVs sign in through the gateway, which needs no proof.
-                phone = if l.challenge.is_empty() {
+                phone = if crate::phones::is_phone_login(&l) {
                     let what = if l.os == "tvos" {
                         "an Apple TV"
                     } else {
                         "a phone"
                     };
                     format!(
-                        "<p class=muted>This is {what}. It reaches your computers through this server, \
-                         so the files it opens pass through the server (they are never stored).</p>"
+                        "<p class=muted>This is {what}. It connects to your computers itself, \
+                         end-to-end encrypted. This server cannot see your files or their names.</p>"
                     )
                 } else {
                     String::new()
@@ -730,10 +729,7 @@ pub async fn activate_post(
 /// `GET /devices`.
 pub async fn devices_page(State(app): State<App>, headers: HeaderMap) -> Page {
     let s = require(&app, &headers, "/devices").await?;
-    let list = app
-        .presence
-        .device_list(&s.account.id, &s.account.email, "")
-        .await?;
+    let devices = app.store.devices(&s.account.id).await?;
     let mut body = format!(
         "<p class=muted>Signed in as {}.</p>",
         email(&s.account.email)
@@ -744,11 +740,11 @@ pub async fn devices_page(State(app): State<App>, headers: HeaderMap) -> Page {
     if let Some(line) = plan_line(&access) {
         body.push_str(&line);
     }
-    if list.devices.is_empty() {
+    if devices.is_empty() {
         body.push_str("<p>No devices yet. Run <code>hopdir login</code> on a computer.</p>");
     } else {
         body.push_str("<table>");
-        for d in &list.devices {
+        for d in &devices {
             let _ = write!(
                 body,
                 "<tr><td><b>{name}</b> <span class=muted>{os} · {state}</span></td><td class=end>\
@@ -756,11 +752,11 @@ pub async fn devices_page(State(app): State<App>, headers: HeaderMap) -> Page {
                  <button>Remove</button></form></td></tr>",
                 name = esc(&d.name),
                 os = esc(os_name(&d.os)),
-                state = match (d.kind.is_device(), d.online) {
-                    (true, true) => "online",
-                    (true, false) => "offline",
-                    (false, true) => "through this server, in use",
-                    (false, false) => "through this server",
+                state = match d.kind.as_str() {
+                    "phone" => "signed in",
+                    "gateway" => "update the Hopdir app on it",
+                    _ if app.presence.is_online(&s.account.id, &d.id) => "online",
+                    _ => "offline",
                 },
                 id = esc(&d.id),
                 csrf = s.csrf

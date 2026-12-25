@@ -24,7 +24,7 @@ This repository is Hopdir's engine: the background service, the command-line cli
 ## How it works
 
 - **Direct, encrypted connections.** Devices talk over QUIC with TLS 1.3 ([iroh](https://github.com/n0-computer/iroh)). Each device has its own Ed25519 key and only accepts devices on its allow-list.
-- **Nothing is uploaded.** The server only signs you in and tells your devices how to find each other. When two computers cannot connect directly, a relay passes their encrypted traffic along without being able to read it. Phones away from home reach your computers through the server, which forwards files without storing them; on the home network they connect directly ([details](docs/self-hosting.md#phones)).
+- **Nothing is uploaded.** The server only signs you in and tells your devices how to find each other. When two computers cannot connect directly, a relay passes their encrypted traffic along without being able to read it. Phones and TVs connect the same way, each with its own key ([details](docs/self-hosting.md#phones)).
 - **A real drive.** Shared folders appear in Explorer, Finder or your file manager: a drive through [Dokany](https://github.com/dokan-dev/dokany) on Windows, a local NFS mount on macOS (nothing to install), FUSE on Linux.
 - **Safe by default.** Other devices may only read until you allow more. Deleting moves files to the owner's Trash or Recycle Bin, never removes them for good.
 
@@ -44,7 +44,7 @@ The details are in the [protocol specification](docs/protocol.md).
 | [`ipc`](crates/ipc) | The daemon's local API (Unix socket / named pipe) |
 | [`cli`](crates/cli) | `hopdir`, the command-line client |
 | [`mcp`](crates/mcp) | Read-only access for AI agents over MCP ([docs](docs/mcp.md)) |
-| [`coordinator`](crates/coordinator) | `hopdir-server`: sign-in, discovery, the relay and the phone gateway |
+| [`coordinator`](crates/coordinator) | `hopdir-server`: sign-in, discovery and the relay |
 | [`testnet`](crates/testnet) | Network simulation tests with NATs and bad links (Linux only) |
 
 The desktop app for Windows and macOS and the iPhone, Android and Apple TV apps are built on this engine. They are not in this repository: get them from [hopdir.com](https://hopdir.com).

@@ -16,6 +16,7 @@ mod handshake;
 mod kind;
 pub mod media;
 mod messages;
+mod place;
 mod version;
 pub mod write;
 
@@ -26,6 +27,7 @@ pub use messages::{
     Capabilities, ErrorBody, ErrorCode, Extension, Hello, HelloAccept, HelloReject, Ping, Pong,
     RejectReason,
 };
+pub use place::on_one_network;
 pub use version::{OutdatedSide, ProtocolVersion, VersionMismatch, VersionRange};
 
 /// QUIC ALPN for device-to-device connections. Deliberately carries no
@@ -35,9 +37,16 @@ pub const ALPN: &[u8] = b"hopdir";
 
 /// QUIC ALPN of a phone or TV app that reaches a computer without the server
 /// (ADR 0095). Every stream it opens carries one HTTP/1.1 connection to the
-/// computer's phone server and nothing else. The dialing app and this crate's
-/// users share the name here.
-pub const PHONE_ALPN: &[u8] = b"hopdir/phone/1";
+/// computer's phone server and nothing else.
+///
+/// First the app opens one unidirectional stream with [`PHONE_TOKEN_LEN`]
+/// ASCII characters it made up (ADR 0106). Every request then carries them as
+/// its bearer token, so that another app on the phone cannot use the
+/// connection.
+pub const PHONE_ALPN: &[u8] = b"hopdir/phone/2";
+
+/// Length of the token on a [`PHONE_ALPN`] connection.
+pub const PHONE_TOKEN_LEN: usize = 64;
 
 /// The first byte of every QUIC stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

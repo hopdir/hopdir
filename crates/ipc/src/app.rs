@@ -1,9 +1,22 @@
-//! The phone app's API (ADR 0035): JSON over HTTPS, answered by the
-//! server's gateway, and later by a computer on the home network.
+//! The phone app's API (ADR 0035): JSON over HTTP. The server answers the
+//! calls about the account; a computer's phone server answers those about
+//! its files, over a connection only the two can read (ADR 0106).
+//!
+//! The server:
 //!
 //! - `POST /v1/app/login/start` [`LoginStart`] → [`LoginStarted`]
 //! - `POST /v1/app/login/poll` [`LoginPoll`] → [`LoginPollResult`]
-//! - `GET /v1/app/devices` → [`Devices`] (online devices only, README §2)
+//! - `POST /v1/app/key` [`PhoneKey`] → 204
+//! - `GET /v1/app/computers` → [`Computers`] (online ones only, README §2)
+//! - `POST /v1/logout` → 204: signs the phone out
+//! - `GET /v1/app/account` → [`AccountInfo`] and
+//!   `POST /v1/app/account/delete` [`AccountDelete`] → [`AccountDeleted`]:
+//!   deletes the whole account (ADR 0096).
+//!
+//! A computer:
+//!
+//! - `GET /v1/app/devices` → [`Devices`]: itself, and for a phone paired at
+//!   home the other online devices
 //! - `GET /v1/app/list?path=device[/share/…]` → [`Entries`]
 //! - `GET|HEAD /v1/app/file?path=device/share/…`, with an optional `Range`
 //!   header → the bytes (200, 206 or 416)
@@ -19,14 +32,7 @@
 //! - `POST /v1/app/mkdir` [`PathBody`] → 201
 //! - `POST /v1/app/rename` [`RenameBody`] → 204 (409 if the name is taken)
 //! - `POST /v1/app/trash` [`PathBody`] → 204: to the computer's Trash
-//! - `GET /v1/app/routes[?key=…]` → [`Routes`]: how to reach computers on the
-//!   home network instead of through the server (ADR 0077) and, for the key
-//!   the app connects with (hex), from anywhere (ADR 0095). Gateways only.
-//! - `POST /v1/logout` → 204: signs the phone out (revokes its gateway)
-//! - `GET /v1/app/account` → [`AccountInfo`] and
-//!   `POST /v1/app/account/delete` [`AccountDelete`] → [`AccountDeleted`]:
-//!   deletes the whole account (ADR 0096). Gateways only; 404 from older
-//!   servers.
+//! - `POST /v1/logout`: signs out a phone paired at home
 //!
 //! The calls that change files answer 403 when the computer lets this phone
 //! only read (ADR 0076).
@@ -59,8 +65,12 @@ use crate::msg::EntryInfo;
 pub struct LoginStart {
     /// The phone's name, e.g. "Anna's iPhone".
     pub name: String,
-    /// `ios` or `android`.
+    /// `ios`, `tvos` or `android`.
     pub os: String,
+    /// The app's public key (hex), which it made and keeps (ADR 0106).
+    /// Absent from apps before it, which are asked to update.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_key: Option<String>,
 }
 
 /// The code to approve in a browser.
@@ -74,6 +84,8 @@ pub struct LoginStarted {
     pub verification_uri_complete: String,
     /// Secret to poll with.
     pub poll_token: String,
+    /// What the app signs to poll.
+    pub challenge: String,
     /// Seconds between polls.
     pub interval_s: u64,
     /// Seconds until the code expires.
@@ -126,6 +138,19 @@ pub struct AccountDeleted {
 pub struct LoginPoll {
     /// From [`LoginStarted`].
     pub poll_token: String,
+    /// The app's key over `LOGIN_PROOF_PREFIX || challenge` (hex).
+    #[serde(default)]
+    pub signature: String,
+}
+
+/// `POST /v1/app/key`: the key of an app that signed in before ADR 0106.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhoneKey {
+    /// The app's public key (hex).
+    pub public_key: String,
+    /// Its signature over `PHONE_KEY_PROOF_PREFIX || token` (hex), with the
+    /// bearer token of this request.
+    pub signature: String,
 }
 
 /// The answer to a poll.
@@ -225,38 +250,21 @@ pub struct RenameBody {
     pub to: String,
 }
 
-/// Computers the phone may reach directly, when it is on their network.
+/// The account's online computers.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Routes {
-    /// One per online computer that offers it.
-    pub routes: Vec<Route>,
+pub struct Computers {
+    /// The account's e-mail address.
+    pub account: String,
+    /// Each with where to reach it.
+    pub computers: Vec<Computer>,
 }
 
-/// How to reach one computer: its phone server (ADR 0037) answers the same
-/// API for its own folders.
+/// Where the app dials a computer, with [`hopdir_proto::PHONE_ALPN`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Route {
-    /// The computer's name, as in [`Device`].
-    pub device: String,
-    /// Addresses to try.
-    pub addresses: Vec<String>,
-    /// HTTPS port.
-    pub port: u16,
-    /// The only certificate authority to trust for it (DER, base64).
-    pub ca: String,
-    /// Bearer token for this computer.
-    pub token: String,
-    /// The way from other networks, if the app gave its key and the computer
-    /// offers it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub far: Option<FarRoute>,
-}
-
-/// Where the phone dials a computer from any network, with
-/// [`hopdir_proto::PHONE_ALPN`] (ADR 0095). The same phone server answers.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FarRoute {
-    /// The computer's public key (hex).
+pub struct Computer {
+    /// Its name in the account.
+    pub name: String,
+    /// Its public key (hex): the app accepts no other.
     pub node: String,
     /// The relay both meet at.
     #[serde(default, skip_serializing_if = "Option::is_none")]

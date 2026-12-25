@@ -568,7 +568,7 @@ async fn revocation_loop(allow: AllowList, registry: Registry) {
                 return false;
             };
             let allowed = if conn.alpn() == PHONE_ALPN {
-                allow.phone_gateway(peer).is_some()
+                allow.is_phone(peer)
             } else {
                 allow.contains(peer)
             };

@@ -10,7 +10,7 @@ pub mod api;
 pub mod auth;
 pub mod billing;
 pub mod config;
-pub mod gateway;
+pub mod phones;
 pub mod presence;
 pub mod relay;
 pub mod secret;
@@ -21,7 +21,7 @@ use std::{net::SocketAddr, ops::Deref, sync::Arc, time::Duration};
 
 use axum::{
     Router,
-    routing::{get, post},
+    routing::{any, get, post},
 };
 pub use config::Config;
 pub use store::{Store, StoreError};
@@ -58,9 +58,6 @@ pub enum StartError {
     /// The relay.
     #[error("relay: {0}")]
     Relay(String),
-    /// The phone gateway's folder.
-    #[error("phone gateway folder: {0}")]
-    Gateway(std::io::Error),
 }
 
 /// Shared state of the server.
@@ -82,8 +79,6 @@ pub struct AppInner {
     pub github: Option<auth::GitHub>,
     /// E-mail links, if configured.
     pub mailer: Option<auth::Mailer>,
-    /// The phone gateway, if on (ADR 0035).
-    pub gateway: Option<Arc<gateway::Gateways>>,
     attempts: web::Attempts,
     /// New installation ids per address in the current hour (ADR 0085).
     pub(crate) new_installs: api::NewInstalls,
@@ -119,15 +114,8 @@ impl App {
             config.relay.url.clone(),
             config.billing.clone(),
         );
-        let gateway = if config.gateway.enabled {
-            Some(Arc::new(
-                gateway::Gateways::new(&config.gateway).map_err(StartError::Gateway)?,
-            ))
-        } else {
-            None
-        };
+        phones::forget_old_keys(&config.phones.dir);
         Ok(Self(Arc::new(AppInner {
-            gateway,
             presence,
             http: auth::http_client(),
             states: auth::States::default(),
@@ -172,7 +160,6 @@ impl App {
             oidc: a.oidc.clone(),
             github: a.github.clone(),
             mailer: a.mailer.clone(),
-            gateway: a.gateway.clone(),
             attempts: web::Attempts::default(),
             new_installs: api::NewInstalls::default(),
         })
@@ -217,35 +204,14 @@ impl App {
             .route("/v1/logout", post(api::logout))
             .route("/v1/events", get(api::events))
             .route("/v1/stats", post(api::stats))
-            .route("/v1/app/login/start", post(gateway::login_start))
-            .route("/v1/app/login/poll", post(gateway::login_poll))
-            .route("/v1/app/login/apple", post(gateway::login_apple))
-            .route("/v1/app/account", get(gateway::account))
-            .route("/v1/app/account/delete", post(gateway::account_delete))
-            .route("/v1/app/devices", get(gateway::devices))
-            .route("/v1/app/list", get(gateway::list))
-            .route("/v1/app/file", get(gateway::file).head(gateway::file))
-            .route("/v1/app/mkdir", post(gateway::mkdir))
-            .route("/v1/app/rename", post(gateway::rename))
-            .route("/v1/app/trash", post(gateway::trash))
-            .route(
-                "/v1/app/upload",
-                post(gateway::upload_start)
-                    .put(gateway::upload_piece)
-                    .delete(gateway::upload_cancel)
-                    .layer(axum::extract::DefaultBodyLimit::max(
-                        hopdir_core::ipc::app::UPLOAD_PIECE,
-                    )),
-            )
-            .route("/v1/app/upload/finish", post(gateway::upload_finish))
-            .route("/v1/app/routes", get(gateway::routes))
-            .route("/v1/app/media/info", get(gateway::media_info))
-            .route("/v1/app/media/open", post(gateway::media_open))
-            .route(
-                "/v1/app/media/s/{id}",
-                axum::routing::delete(gateway::media_close),
-            )
-            .route("/v1/app/media/s/{id}/{name}", get(gateway::media_fetch))
+            .route("/v1/app/login/start", post(phones::login_start))
+            .route("/v1/app/login/poll", post(phones::login_poll))
+            .route("/v1/app/login/apple", post(phones::login_apple))
+            .route("/v1/app/key", post(phones::set_key))
+            .route("/v1/app/computers", get(phones::computers))
+            .route("/v1/app/account", get(phones::account))
+            .route("/v1/app/account/delete", post(phones::account_delete))
+            .route("/v1/app/{*old}", any(phones::gone))
             .route("/", get(web::home))
             .route("/favicon.ico", get(web::favicon_ico))
             .route("/favicon.svg", get(web::favicon_svg))
@@ -302,7 +268,6 @@ impl Coordinator {
                     &app.config.relay,
                     app.store.clone(),
                     app.config.billing.clone(),
-                    app.gateway.clone(),
                 )
                 .await
                 .map_err(StartError::Relay)?,
@@ -320,25 +285,6 @@ impl Coordinator {
         let (stop, stopped) = oneshot::channel::<()>();
         let router = app.router();
         let purge = app.store.clone();
-        let reaper = app.gateway.clone().map(|g| {
-            // Gateways reach this server over loopback.
-            let ip = match addr.ip() {
-                std::net::IpAddr::V4(ip) if ip.is_unspecified() => {
-                    std::net::IpAddr::from([127, 0, 0, 1])
-                }
-                std::net::IpAddr::V6(ip) if ip.is_unspecified() => {
-                    std::net::Ipv6Addr::LOCALHOST.into()
-                }
-                ip => ip,
-            };
-            g.set_server(format!("http://{}", SocketAddr::new(ip, addr.port())));
-            tokio::spawn(async move {
-                loop {
-                    tokio::time::sleep(g.reap_every()).await;
-                    g.reap().await;
-                }
-            })
-        });
         let task = tokio::spawn(async move {
             let cleaner = tokio::spawn(async move {
                 loop {
@@ -354,9 +300,6 @@ impl Coordinator {
                 })
                 .await;
             cleaner.abort();
-            if let Some(r) = reaper {
-                r.abort();
-            }
             if let Err(e) = r {
                 tracing::error!(error = %e, "HTTP server failed");
             }
@@ -393,9 +336,6 @@ impl Coordinator {
         }
         self.task.abort();
         let _ = (&mut self.task).await;
-        if let Some(g) = &self.app.gateway {
-            g.stop_all().await;
-        }
         if let Some(r) = self.relay.take() {
             r.shutdown().await;
         }

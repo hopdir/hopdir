@@ -1,6 +1,6 @@
 [package]
 name = "hopdir-phone-link"
-description = "The direct way from the phone and TV apps to a computer (ADR 0095)"
+description = "The way from the phone and TV apps to a computer (ADR 0095, ADR 0106)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -23,3 +23,7 @@ hopdir-proto.workspace = true
 iroh = { version = "1.6", default-features = false, features = ["tls-ring"] }
 tokio = { workspace = true, features = ["net"] }
 tracing.workspace = true
+
+# The Android app calls it through JNI. The version other dependencies use.
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"

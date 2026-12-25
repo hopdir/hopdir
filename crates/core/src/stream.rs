@@ -7,7 +7,7 @@
 //! 128-bit token, so other apps on the same machine cannot use it.
 //!
 //! [`Streamer`] answers one request without the server, for a host that
-//! has its own HTTP server (the phone gateway in `hopdir-server`).
+//! has its own HTTP server (the phone server).
 
 use std::{
     collections::HashMap,

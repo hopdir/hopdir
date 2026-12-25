@@ -1,6 +1,5 @@
 //! Videos adapted by a computer, relayed to a player (ADR 0070): the app
-//! API's `/v1/app/media/…` calls, shared by the server's gateway and the
-//! computer's phone server. The playlist and segment addresses carry the
+//! API's `/v1/app/media/…` calls, for the computer's phone server. The playlist and segment addresses carry the
 //! computer's unguessable session id and no credentials, so this keeps
 //! which device each session it opened is on, and fetches only those.
 
@@ -182,11 +181,6 @@ impl MediaRelay {
             session: opened.session,
             duration_ms: opened.duration_ms,
         })
-    }
-
-    /// Whether this device opened session `id` and still keeps it.
-    pub fn has(&self, id: &str) -> bool {
-        self.map().contains_key(id)
     }
 
     /// A file of a session: its content type and bytes.

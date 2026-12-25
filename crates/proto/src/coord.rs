@@ -18,6 +18,10 @@ pub const WELL_KNOWN_PATH: &str = "/.well-known/hopdir";
 /// sign-in: `LOGIN_PROOF_PREFIX || challenge`.
 pub const LOGIN_PROOF_PREFIX: &[u8] = b"hopdir-login-v1:";
 
+/// Prefix of the message a phone signs to give a sign-in from before ADR 0106
+/// its own key: `PHONE_KEY_PROOF_PREFIX || token`.
+pub const PHONE_KEY_PROOF_PREFIX: &[u8] = b"hopdir-phone-key-v1:";
+
 /// `GET /.well-known/hopdir`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WellKnown {
@@ -134,6 +138,20 @@ pub struct AccountDevice {
     pub kind: DeviceKind,
 }
 
+/// A phone or a TV of the account. It connects to the computers with a key
+/// that only it has; they let it in to their phone server and nothing else.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountPhone {
+    /// Id at the coordinator.
+    pub id: String,
+    /// Name, unique in the account.
+    pub name: String,
+    /// Operating system.
+    pub os: String,
+    /// Public key (iroh identity).
+    pub public_key: String,
+}
+
 /// What an account device is.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -141,9 +159,8 @@ pub enum DeviceKind {
     /// A computer running `hopdird`.
     #[default]
     Device,
-    /// The server's gateway for a phone (ADR 0035): a read-only client that
-    /// may connect to the account's devices but serves nothing. Devices
-    /// accept it, and never dial or list it.
+    /// A gateway of an older server for a phone (ADR 0035). It could read
+    /// what the phone opened, so devices no longer let it in (ADR 0106).
     Gateway,
 }
 
@@ -180,6 +197,10 @@ pub struct DeviceList {
     pub you: String,
     /// Every device of the account that is not revoked, the caller included.
     pub devices: Vec<AccountDevice>,
+    /// The account's phones and TVs (ADR 0106). Apart from `devices`, because
+    /// older computers would take them for computers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub phones: Vec<AccountPhone>,
     /// The relay to use.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay: Option<String>,

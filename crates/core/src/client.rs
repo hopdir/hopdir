@@ -15,10 +15,7 @@ use hopdir_proto::{
         MediaClose, MediaClosed, MediaFetch, MediaInfo, MediaOpen, MediaOpened, MediaProbe,
         MediaProbed,
     },
-    write::{
-        Create, Done, Fsync, GetHomeRoute, GetPhoneRoute, HomeRoute, MkDir, PhoneRoute, Rename,
-        SetAttr, Trash, Trashed, WRITE_MAX_LEN, Write,
-    },
+    write::{Create, Done, Fsync, MkDir, Rename, SetAttr, Trash, Trashed, WRITE_MAX_LEN, Write},
 };
 
 use crate::session::ClientSession;
@@ -490,32 +487,6 @@ impl RemoteFs {
         };
         let _: Trashed = self.change(&req, &[node]).await?;
         Ok(())
-    }
-
-    /// How a phone reaches the owner on its home network (gateways only).
-    pub async fn home_route(&self) -> Result<HomeRoute, ClientError> {
-        if !self.capabilities().contains(Capabilities::HOME_ROUTE) {
-            return Err(ClientError::Remote {
-                code: ErrorCode::UNSUPPORTED,
-                message: "this computer runs an older Hopdir".into(),
-            });
-        }
-        self.call(&GetHomeRoute {}).await
-    }
-
-    /// Asks the owner to let this gateway's phone in with `key` (gateways
-    /// only, ADR 0095).
-    pub async fn phone_route(&self, key: iroh::PublicKey) -> Result<PhoneRoute, ClientError> {
-        if !self.capabilities().contains(Capabilities::PHONE_ROUTE) {
-            return Err(ClientError::Remote {
-                code: ErrorCode::UNSUPPORTED,
-                message: "this computer runs an older Hopdir".into(),
-            });
-        }
-        self.call(&GetPhoneRoute {
-            key: *key.as_bytes(),
-        })
-        .await
     }
 
     /// A lease on `node`: the one held, or a new one. `None` if the owner

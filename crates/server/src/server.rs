@@ -7,7 +7,6 @@ use std::{
     io,
     num::NonZeroUsize,
     path::PathBuf,
-    pin::Pin,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -29,8 +28,8 @@ use hopdir_proto::{
         MediaProbed,
     },
     write::{
-        Access, Create, Done, Fsync, GetHomeRoute, GetPhoneRoute, HomeRoute, MkDir, PART_PREFIX,
-        PhoneRoute, Rename, SetAttr, Trash, Trashed, WRITE_MAX_LEN, Write,
+        Access, Create, Done, Fsync, MkDir, PART_PREFIX, Rename, SetAttr, Trash, Trashed,
+        WRITE_MAX_LEN, Write,
     },
 };
 use iroh::PublicKey;
@@ -76,40 +75,6 @@ struct Inner {
     /// folder changes place in between (see [`crate::path`]).
     tree: tokio::sync::RwLock<()>,
     trash: TrashBin,
-    home_route: std::sync::OnceLock<HomeRouteHook>,
-    phone_route: std::sync::OnceLock<PhoneRouteHook>,
-}
-
-/// Answers a phone gateway's `HOME_ROUTE` (ADR 0077): the host runs the
-/// phone server, this crate does not.
-pub struct HomeRouteHook(
-    #[allow(clippy::type_complexity)]
-    pub  Box<
-        dyn Fn(PublicKey) -> Pin<Box<dyn Future<Output = Option<HomeRoute>> + Send>> + Send + Sync,
-    >,
-);
-
-impl std::fmt::Debug for HomeRouteHook {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("HomeRouteHook")
-    }
-}
-
-/// Answers a phone gateway's `PHONE_ROUTE` (ADR 0095) for the phone with the
-/// given key.
-pub struct PhoneRouteHook(
-    #[allow(clippy::type_complexity)]
-    pub  Box<
-        dyn Fn(PublicKey, PublicKey) -> Pin<Box<dyn Future<Output = Option<PhoneRoute>> + Send>>
-            + Send
-            + Sync,
-    >,
-);
-
-impl std::fmt::Debug for PhoneRouteHook {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("PhoneRouteHook")
-    }
 }
 
 impl Server {
@@ -135,8 +100,6 @@ impl Server {
                 writers: tokio::sync::watch::Sender::default(),
                 tree: tokio::sync::RwLock::default(),
                 trash,
-                home_route: std::sync::OnceLock::new(),
-                phone_route: std::sync::OnceLock::new(),
             }),
         })
     }
@@ -183,16 +146,6 @@ impl Server {
     /// Whether `peer` may change files.
     pub fn may_write(&self, peer: &PublicKey) -> bool {
         self.inner.writers.borrow().contains(peer)
-    }
-
-    /// Answers `HOME_ROUTE` with `hook`; once. Without one it is refused.
-    pub fn set_home_route(&self, hook: HomeRouteHook) {
-        let _ = self.inner.home_route.set(hook);
-    }
-
-    /// Answers `PHONE_ROUTE` with `hook`; once. Without one it is refused.
-    pub fn set_phone_route(&self, hook: PhoneRouteHook) {
-        let _ = self.inner.phone_route.set(hook);
     }
 
     /// Enables the media requests (ADR 0070), with temporary files in
@@ -572,36 +525,6 @@ impl ServeSession {
                 ErrorCode::BAD_REQUEST,
                 "WRITE is sent on a data stream",
             )),
-            MessageKind::HOME_ROUTE => {
-                decode::<GetHomeRoute>(frame)?;
-                let route = match (self.server.inner.home_route.get(), self.peer) {
-                    (Some(hook), Some(peer)) => (hook.0)(peer).await,
-                    _ => None,
-                };
-                let route = route.ok_or_else(|| {
-                    Refusal::new(
-                        ErrorCode::PERMISSION_DENIED,
-                        "no home route for this device",
-                    )
-                })?;
-                reply(&route)
-            }
-            MessageKind::PHONE_ROUTE => {
-                let req = decode::<GetPhoneRoute>(frame)?;
-                let key = PublicKey::from_bytes(&req.key)
-                    .map_err(|_| Refusal::new(ErrorCode::BAD_REQUEST, "not a key"))?;
-                let route = match (self.server.inner.phone_route.get(), self.peer) {
-                    (Some(hook), Some(peer)) => (hook.0)(peer, key).await,
-                    _ => None,
-                };
-                let route = route.ok_or_else(|| {
-                    Refusal::new(
-                        ErrorCode::PERMISSION_DENIED,
-                        "no phone route for this device",
-                    )
-                })?;
-                reply(&route)
-            }
             MessageKind::MEDIA_PROBE => {
                 let req = decode::<MediaProbe>(frame)?;
                 let (media, share) = (self.media()?, self.share(&req.node.share)?);

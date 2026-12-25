@@ -13,7 +13,6 @@ use iroh_relay::server::{
 use crate::{
     billing,
     config::{BillingConfig, RelayConfig, TlsFiles},
-    gateway::Gateways,
     store::Store,
 };
 
@@ -24,25 +23,12 @@ pub struct Relay {
 }
 
 #[derive(Debug)]
-struct RegisteredOnly(Store, BillingConfig, Option<Arc<Gateways>>);
+struct RegisteredOnly(Store, BillingConfig);
 
 impl AccessControl for RegisteredOnly {
     async fn on_connect(&self, request: &ClientRequest) -> Access {
         let key = request.endpoint_id();
-        let device = match self.0.device_by_key(&key.to_string()).await {
-            // A phone's app has a key of its own; it counts as its gateway's
-            // device (ADR 0095).
-            Ok(None) => match self.2.as_ref().and_then(|g| g.device_of_phone(&key)) {
-                Some(id) => self
-                    .0
-                    .device(&id)
-                    .await
-                    .map(|d| d.filter(|d| d.revoked_at.is_none())),
-                None => Ok(None),
-            },
-            r => r,
-        };
-        match device {
+        match self.0.device_by_key(&key.to_string()).await {
             Ok(Some(d)) => {
                 match billing::access(&self.0, &self.1, &d.account_id, crate::now()).await {
                     Ok(a) if a.allowed() => Access::Allow,
@@ -87,11 +73,10 @@ impl Relay {
         c: &RelayConfig,
         store: Store,
         billing: BillingConfig,
-        phones: Option<Arc<Gateways>>,
     ) -> Result<Self, String> {
         let mut relay = rs::RelayConfig::new(c.http_bind);
         if c.registered_devices_only {
-            relay.access = Arc::new(RegisteredOnly(store, billing, phones));
+            relay.access = Arc::new(RegisteredOnly(store, billing));
         }
         let mut cfg = rs::ServerConfig::default();
         if let Some(t) = &c.tls {

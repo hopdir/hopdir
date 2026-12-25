@@ -7,7 +7,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use hopdir_proto::coord::{AccountDevice, DeviceList, ServerEvent};
+use hopdir_proto::coord::{AccountDevice, AccountPhone, DeviceKind, DeviceList, ServerEvent};
 use tokio::sync::mpsc;
 
 use crate::{
@@ -170,11 +170,22 @@ impl Presence {
             .plan();
         let inner = self.lock();
         let online = inner.accounts.get(account_id);
+        let phones = devices
+            .iter()
+            .filter(|d| d.kind == "phone")
+            .map(|d| AccountPhone {
+                id: d.id.clone(),
+                name: d.name.clone(),
+                os: d.os.clone(),
+                public_key: d.public_key.clone(),
+            })
+            .collect();
         Ok(DeviceList {
             account: email.to_owned(),
             you: you.to_owned(),
             devices: devices
                 .into_iter()
+                .filter(Device::is_computer)
                 .map(|d| {
                     let s = online.and_then(|m| m.get(&d.id));
                     AccountDevice {
@@ -186,10 +197,11 @@ impl Presence {
                         name: d.name,
                         os: d.os,
                         public_key: d.public_key,
-                        kind: hopdir_proto::coord::DeviceKind::parse(&d.kind),
+                        kind: DeviceKind::Device,
                     }
                 })
                 .collect(),
+            phones,
             relay: self.relay.clone(),
             plan,
         })

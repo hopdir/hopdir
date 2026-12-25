@@ -250,7 +250,7 @@ async fn nat_holepunch() -> Result<String> {
 /// its key and the relay: the link becomes direct if hole punching works, and
 /// stays on the relay if not (ADR 0105). The computer answers with an echo here.
 async fn phone_link(phone_net: Net, computer_net: Net) -> Result<String> {
-    use hopdir_phone_link::{Computer, LinkError, Links};
+    use hopdir_phone_link::{Computer, LinkError, Links, Way};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     let sim = Sim::new().await?;
@@ -260,21 +260,21 @@ async fn phone_link(phone_net: Net, computer_net: Net) -> Result<String> {
     let home = sim.router("home", computer_net).await?;
     let phone_dev = sim.device("phone", &away).await?;
     let pc_dev = sim.device("pc", &home).await?;
-    let (gateway, pc) = (DeviceKey::generate(), DeviceKey::generate());
-    let links = Links::with_roots(relay.roots());
+    let pc = DeviceKey::generate();
+    let links = Links::new().trusting(relay.roots());
     let phone_key: iroh::PublicKey = links.key().parse()?;
 
     let (stop, stopped) = oneshot::channel::<()>();
     let cfg = sim::config(&pc, Some(&relay), false);
-    let gateway = gateway.public();
     let pc_task = pc_dev.spawn(async move |_| -> Result<()> {
         let node = Node::bind(cfg).await?;
-        node.allow().insert(gateway);
-        node.allow().allow_phone(phone_key, gateway);
+        node.allow().set_phones([phone_key]);
         let n = node.clone();
         let serve = tokio::spawn(async move {
             while let Some(conn) = n.accept_phone().await {
                 tokio::spawn(async move {
+                    // Its token.
+                    let _ = conn.accept_uni().await;
                     while let Ok((mut send, mut recv)) = conn.accept_bi().await {
                         tokio::spawn(async move {
                             let _ = tokio::io::copy(&mut recv, &mut send).await;
@@ -309,10 +309,10 @@ async fn phone_link(phone_net: Net, computer_net: Net) -> Result<String> {
             let way = if matches!(phone_net, Net::Symmetric) {
                 // Time enough for a direct path, if there were one.
                 tokio::time::sleep(Duration::from_secs(7)).await;
-                ensure!(links.is_direct(port) == Some(false), "not on the relay");
+                ensure!(links.way(port) == Some(Way::Relay), "not on the relay");
                 "relayed"
             } else {
-                while links.is_direct(port) != Some(true) {
+                while links.way(port) != Some(Way::Direct) {
                     ensure!(start.elapsed() < T, "no direct path");
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }

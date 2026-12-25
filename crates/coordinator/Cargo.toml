@@ -17,7 +17,7 @@ workspace = true
 
 [dependencies]
 hopdir-proto.workspace = true
-hopdir-core.workspace = true
+hopdir-ipc.workspace = true
 argon2.workspace = true
 base64.workspace = true
 axum.workspace = true
@@ -44,6 +44,7 @@ url.workspace = true
 webpki-roots.workspace = true
 
 [dev-dependencies]
+hopdir-core.workspace = true
 iroh.workspace = true
 hopdir-phone-link.workspace = true
 tempfile.workspace = true

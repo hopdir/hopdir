@@ -1,8 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::print_stdout)] // Test helpers fail loudly by design.
 
-//! The read-only client role (milestone 13, ADR 0035), as the server's
-//! gateway runs it for a phone: the daemon's logic called in-process, and
-//! media streamed over loopback HTTP with byte ranges.
+//! The read-only client role (milestone 13): the daemon's logic called
+//! in-process, and media streamed over loopback HTTP with byte ranges.
 
 use std::{sync::Arc, time::Duration, time::Instant};
 

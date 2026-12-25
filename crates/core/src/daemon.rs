@@ -43,7 +43,7 @@ pub enum Role {
     /// API socket.
     #[default]
     Desktop,
-    /// A client called in-process, such as the server's gateway for a phone
+    /// A client called in-process, such as one inside another program
     /// (ADR 0035). Serves nothing, mounts nothing, and neither writes nor
     /// reads files on its own machine. What it may change on the user's
     /// computers, each of them decides (ADR 0076).
@@ -100,9 +100,9 @@ struct Cloud {
     /// What the server last said of each: connected now, and when it was
     /// last seen (Unix seconds).
     seen: Vec<(PublicKey, bool, Option<i64>)>,
-    /// The account's phone gateways, with the phones' names: they may
-    /// connect, and are never dialed or listed.
-    clients: Vec<(PublicKey, String)>,
+    /// The account's phones and TVs, with their names: they may connect to
+    /// the phone server, and are never dialed or listed.
+    phones: Vec<(PublicKey, String)>,
     /// The channel and the task that applies its events.
     tasks: Vec<tokio::task::JoinHandle<()>>,
     /// The account's plan, on a server that charges (ADR 0083).
@@ -145,6 +145,8 @@ pub struct Daemon {
     /// Paused (ADR 0033): the node knows no devices, so it connects to none
     /// and accepts none. Not saved.
     paused: AtomicBool,
+    /// The same, for the channel to the server.
+    pause_told: tokio::sync::watch::Sender<bool>,
     /// Every known device, paused or not (for status while paused).
     book: Mutex<DeviceBook>,
     /// What other devices may do here (ADR 0076).
@@ -185,7 +187,7 @@ impl Daemon {
     }
 
     /// Like [`Self::start_as`], listening on UDP `port` instead of the one
-    /// in `config.toml` (the server's phone gateways, ADR 0069).
+    /// in `config.toml` (for hosts that run several).
     pub async fn start_on(
         home: Home,
         log_file: Option<PathBuf>,
@@ -234,6 +236,7 @@ impl Daemon {
             cache_key: Mutex::new(None),
             mounted: tokio::sync::Mutex::new(None),
             paused: AtomicBool::new(false),
+            pause_told: tokio::sync::watch::Sender::new(false),
             book: Mutex::new(book),
             access: Mutex::new(access),
             role,
@@ -277,8 +280,6 @@ impl Daemon {
         }
         if let Some(server) = me.inst.server() {
             server.enable_media(me.home.media_dir());
-            server.set_home_route(home_route_hook(Arc::downgrade(&me)));
-            server.set_phone_route(phone_route_hook(Arc::downgrade(&me)));
             tokio::spawn(accept_phones(me.inst.node().clone(), Arc::downgrade(&me)));
             tokio::spawn(recheck_missing_shares(Arc::downgrade(&me)));
             tokio::spawn(look_for_media_tools(Arc::downgrade(&me)));
@@ -341,7 +342,7 @@ impl Daemon {
 
     /// Unmounts, stops streaming and the coordinator channel, and closes
     /// every connection. [`Self::run`] does this when it returns; an
-    /// in-process host (the server's gateway) calls it itself.
+    /// in-process host calls it itself.
     pub async fn shutdown(&self) {
         if let Some(m) = self.mounted.lock().await.take()
             && let Err(e) = m.unmount().await
@@ -639,7 +640,7 @@ impl Daemon {
             rtt_ms: None,
             writable: write,
         }];
-        // A gateway reaches the others itself.
+        // A phone of the account reaches the others itself.
         if matches!(phone, PhoneClient::Paired { .. }) {
             devices.extend(
                 self.device_infos()
@@ -659,11 +660,11 @@ impl Daemon {
     fn phone_access(&self, phone: &PhoneClient) -> Access {
         match phone {
             PhoneClient::Paired { id } => lock(&self.access).of(id),
-            PhoneClient::Gateway(key) => lock(&self.access).of(&key.to_string()),
+            PhoneClient::Account(key) => lock(&self.access).of(&key.to_string()),
         }
     }
 
-    /// `path` as this phone may use it: a gateway's token opens this
+    /// `path` as this phone may use it: a phone of the account opens this
     /// computer's own folders only, whatever name it knows it by.
     pub(crate) fn phone_path(&self, phone: &PhoneClient, path: &str) -> Result<String, Refused> {
         if self.paused.load(Ordering::SeqCst) {
@@ -672,7 +673,7 @@ impl Daemon {
         let path = path.trim_matches('/');
         Ok(match phone {
             PhoneClient::Paired { .. } => path.to_owned(),
-            PhoneClient::Gateway(_) => {
+            PhoneClient::Account(_) => {
                 let me = self.inst.self_name().unwrap_or_default();
                 match path.split_once('/') {
                     Some((_, rest)) => format!("{me}/{rest}"),
@@ -751,50 +752,6 @@ impl Daemon {
         ops::upload_cancel(&self.inst, path, id).await
     }
 
-    /// `GET /v1/app/routes`: how the phone reaches the online computers on
-    /// its own network (ADR 0077) and, with the phone's own `key`, from
-    /// anywhere (ADR 0095). Computers that do not offer it are left out, and
-    /// one that does not answer does not delay the others long.
-    pub async fn app_routes(&self, key: Option<PublicKey>) -> hopdir_ipc::app::Routes {
-        use base64::Engine as _;
-        let online = self.device_infos().into_iter().filter(|d| d.online);
-        let asked = online.map(|d| async move {
-            let ask = async {
-                let fs = self.inst.remote(&d.name).await.ok()?;
-                let home = fs.home_route().await.ok()?;
-                let far = match key {
-                    Some(key) => fs.phone_route(key).await.ok(),
-                    None => None,
-                };
-                Some((home, far))
-            };
-            let (r, far) = tokio::time::timeout(Duration::from_secs(3), ask)
-                .await
-                .ok()??;
-            Some(hopdir_ipc::app::Route {
-                device: d.name,
-                addresses: r.addresses,
-                port: r.port,
-                ca: base64::engine::general_purpose::STANDARD.encode(r.ca),
-                token: r.token,
-                far: far.and_then(|f| {
-                    Some(hopdir_ipc::app::FarRoute {
-                        node: PublicKey::from_bytes(&f.node).ok()?.to_string(),
-                        relay: f.relay,
-                        addresses: f.addresses,
-                    })
-                }),
-            })
-        });
-        hopdir_ipc::app::Routes {
-            routes: futures_util::future::join_all(asked)
-                .await
-                .into_iter()
-                .flatten()
-                .collect(),
-        }
-    }
-
     // ---- what other devices may do here (ADR 0076) ----------------------------
 
     /// Every device and phone that can connect, with its access.
@@ -808,7 +765,7 @@ impl Daemon {
             .collect();
         all.sort_by(|a, b| a.1.cmp(&b.1));
         let mut mobile: Vec<(String, String, &str)> = lock(&self.cloud)
-            .clients
+            .phones
             .iter()
             .map(|(k, name)| (k.to_string(), name.clone(), "phone"))
             .chain(phones.into_iter().map(|(id, name)| (id, name, "phone")))
@@ -891,11 +848,6 @@ impl Daemon {
     ) -> Result<hopdir_ipc::app::MediaOpened, crate::media_relay::MediaFail> {
         self.media_paused()?;
         self.relay.open(&self.inst, req).await
-    }
-
-    /// Whether this device opened media session `id`.
-    pub fn media_has(&self, id: &str) -> bool {
-        self.relay.has(id)
     }
 
     /// `GET /v1/app/media/s/<id>/<name>`: a file of a session, with its
@@ -1090,14 +1042,14 @@ impl Daemon {
                 tracing::warn!(device = %d.name, error = %e, "account device skipped");
             }
         }
-        let clients = cloud.clients.iter().map(|(k, _)| *k).collect();
+        let phones = cloud.phones.iter().map(|(k, _)| *k).collect();
         drop(cloud);
         *lock(&self.book) = book.clone();
         if self.paused.load(Ordering::SeqCst) {
-            self.inst.set_clients(Vec::new());
+            self.inst.set_phones(Vec::new());
             self.inst.set_devices(DeviceBook::default());
         } else {
-            self.inst.set_clients(clients);
+            self.inst.set_phones(phones);
             self.inst.set_devices(book);
         }
         Ok(())
@@ -1109,7 +1061,11 @@ impl Daemon {
     fn on_device_list(&self, list: &DeviceList, saved: bool) {
         let me = self.inst.id();
         let mut devices = Vec::new();
-        let mut clients = Vec::new();
+        let phones = list
+            .phones
+            .iter()
+            .filter_map(|p| Some((p.public_key.parse().ok()?, p.name.clone())))
+            .collect();
         let mut seen = Vec::new();
         for d in &list.devices {
             let Ok(key) = d.public_key.parse::<PublicKey>() else {
@@ -1118,8 +1074,9 @@ impl Daemon {
             if key == me {
                 continue;
             }
-            if d.kind == hopdir_proto::coord::DeviceKind::Gateway {
-                clients.push((key, d.name.clone()));
+            // An older server's way to read files for a phone: not let in
+            // (ADR 0106).
+            if !d.kind.is_device() {
                 continue;
             }
             if !saved {
@@ -1146,7 +1103,7 @@ impl Daemon {
             cloud.keys = devices.iter().map(|d| d.key).collect();
             cloud.seen = seen;
             cloud.devices = devices;
-            cloud.clients = clients;
+            cloud.phones = phones;
         }
         if let Err(e) = self.apply_devices() {
             tracing::warn!(error = %e, "applying the account's devices failed");
@@ -1167,6 +1124,7 @@ impl Daemon {
             c,
             account.token.clone(),
             self.inst.node().clone(),
+            self.pause_told.subscribe(),
             tx,
         ));
         let me = Arc::downgrade(self);
@@ -1259,7 +1217,7 @@ impl Daemon {
             cloud.devices.clear();
             cloud.keys.clear();
             cloud.seen.clear();
-            cloud.clients.clear();
+            cloud.phones.clear();
             cloud.plan = None;
             cloud.ended = None;
         }
@@ -1432,6 +1390,7 @@ impl Daemon {
         if self.paused.swap(on, Ordering::SeqCst) == on {
             return Ok(Response::Done);
         }
+        self.pause_told.send_replace(on);
         tracing::info!(paused = on, "pause changed");
         self.apply_devices().map(|()| Response::Done)
     }
@@ -1722,69 +1681,14 @@ fn done(r: Result<(), Refused>) -> Result<Response, String> {
     r.map(|()| Response::Done).map_err(|e| e.message)
 }
 
-/// Answers phone gateways that ask how to reach this computer at home (ADR
-/// 0077): only the account's own, and only while the phone server runs or
-/// can be started.
-fn home_route_hook(daemon: std::sync::Weak<Daemon>) -> hopdir_serve::HomeRouteHook {
-    hopdir_serve::HomeRouteHook(Box::new(move |peer| {
-        let daemon = daemon.clone();
-        Box::pin(async move {
-            let d = daemon.upgrade()?;
-            if !d.inst.is_client(&peer) {
-                return None;
-            }
-            match d.phone_server().await {
-                Ok(slot) => slot.as_ref().map(|s| s.home_route(peer)),
-                Err(e) => {
-                    tracing::warn!(error = %e, "no home network route for phones");
-                    None
-                }
-            }
-        })
-    }))
-}
-
-/// Lets a gateway's phone in from anywhere (ADR 0095), under the same
-/// conditions as [`home_route_hook`].
-fn phone_route_hook(daemon: std::sync::Weak<Daemon>) -> hopdir_serve::PhoneRouteHook {
-    hopdir_serve::PhoneRouteHook(Box::new(move |peer, phone| {
-        let daemon = daemon.clone();
-        Box::pin(async move {
-            let d = daemon.upgrade()?;
-            if !d.inst.is_client(&peer) {
-                return None;
-            }
-            let token = match d.phone_server().await {
-                Ok(slot) => slot.as_ref()?.gateway_token(peer),
-                Err(e) => {
-                    tracing::warn!(error = %e, "no direct route for phones");
-                    return None;
-                }
-            };
-            let node = d.inst.node();
-            node.allow().allow_phone(phone, peer);
-            let addr = node.addr();
-            Some(hopdir_proto::write::PhoneRoute {
-                node: *node.id().as_bytes(),
-                relay: addr.relay_urls().next().map(ToString::to_string),
-                addresses: addr.ip_addrs().map(ToString::to_string).collect(),
-                token,
-            })
-        })
-    }))
-}
-
 /// Serves the phones that reach this computer directly (ADR 0095).
 async fn accept_phones(node: hopdir_net::Node, daemon: std::sync::Weak<Daemon>) {
     while let Some(conn) = node.accept_phone().await {
         let Some(d) = daemon.upgrade() else { return };
-        let Some(gateway) = node.allow().phone_gateway(&conn.remote_id()) else {
-            continue;
-        };
         match d.phone_server().await {
             Ok(slot) => {
                 if let Some(s) = slot.as_ref() {
-                    s.serve(conn, gateway);
+                    s.serve(conn);
                 }
             }
             Err(e) => tracing::warn!(error = %e, "cannot serve a phone"),

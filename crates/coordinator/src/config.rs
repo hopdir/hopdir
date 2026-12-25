@@ -45,9 +45,9 @@ pub struct Config {
     /// How people sign in on the web pages.
     #[serde(default)]
     pub sign_in: SignInConfig,
-    /// The phone gateway (ADR 0035).
-    #[serde(default)]
-    pub gateway: GatewayConfig,
+    /// Phones and TVs; `[gateway]` in files from before ADR 0106.
+    #[serde(default, alias = "gateway")]
+    pub phones: PhonesConfig,
     /// Charging for the use of this server (ADR 0083); off by default.
     #[serde(default)]
     pub billing: BillingConfig,
@@ -100,35 +100,31 @@ fn default_trial_days() -> u32 {
     14
 }
 
-/// The phone gateway: the server reaches the user's computers for their
-/// phones, and forwards what the phones open (nothing is stored).
+/// Phones and TVs. Their files never pass through this server (ADR 0106).
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct GatewayConfig {
-    /// Offer it (default on).
+pub struct PhonesConfig {
+    /// Let them sign in (default on).
     #[serde(default = "yes")]
     pub enabled: bool,
-    /// Where each phone's gateway keeps its device key and token (private:
-    /// mode 0700). No file contents are ever written here.
+    /// Where servers before ADR 0106 kept a key for each phone. Such keys
+    /// are deleted at the start; nothing is written here any more.
     #[serde(default = "default_gateway_dir")]
     pub dir: PathBuf,
-    /// Stop a phone's gateway after this many seconds without a request.
-    #[serde(default = "default_gateway_idle")]
-    pub idle_s: u64,
-    /// UDP ports for the gateways, first and last (inclusive), e.g.
-    /// `[47850, 47881]`: one per running gateway, so they can be opened in
-    /// a firewall and computers reach the gateway directly instead of
-    /// through the relay (ADR 0069). Unset: the OS picks any port.
+    /// No longer used; accepted so that older files still load.
+    #[serde(default)]
+    pub idle_s: Option<u64>,
+    /// No longer used, as [`Self::idle_s`].
     #[serde(default)]
     pub udp_ports: Option<(u16, u16)>,
 }
 
-impl Default for GatewayConfig {
+impl Default for PhonesConfig {
     fn default() -> Self {
         Self {
             enabled: true,
             dir: default_gateway_dir(),
-            idle_s: default_gateway_idle(),
+            idle_s: None,
             udp_ports: None,
         }
     }
@@ -136,10 +132,6 @@ impl Default for GatewayConfig {
 
 fn default_gateway_dir() -> PathBuf {
     PathBuf::from("hopdir-gateway")
-}
-
-fn default_gateway_idle() -> u64 {
-    600
 }
 
 fn default_listen() -> SocketAddr {
@@ -358,7 +350,7 @@ impl Config {
             c.public_url = v;
         }
         if let Ok(v) = std::env::var("HOPDIR_GATEWAY_DIR") {
-            c.gateway.dir = PathBuf::from(v);
+            c.phones.dir = PathBuf::from(v);
         }
         if let Ok(v) = std::env::var("HOPDIR_DATABASE") {
             c.database = v;
@@ -409,13 +401,6 @@ impl Config {
                     p.id
                 )));
             }
-        }
-        if let Some((first, last)) = self.gateway.udp_ports
-            && (first == 0 || first > last)
-        {
-            return Err(ConfigError::Invalid(
-                "gateway udp_ports must be [first, last] with 0 < first <= last".into(),
-            ));
         }
         if self.relay.quic.is_some() {
             if !self.relay.enabled {
@@ -555,16 +540,12 @@ mod tests {
     }
 
     #[test]
-    fn gateway_udp_ports() {
-        let base = "public_url = \"https://x\"\n[sign_in]\nlocal = true\n[gateway]\n";
-        assert_eq!(Config::parse(base).unwrap().gateway.udp_ports, None);
-        let c = Config::parse(&format!("{base}udp_ports = [47850, 47881]")).unwrap();
-        assert_eq!(c.gateway.udp_ports, Some((47850, 47881)));
-        for bad in ["[47881, 47850]", "[0, 10]", "[47850]", "47850"] {
-            assert!(
-                Config::parse(&format!("{base}udp_ports = {bad}")).is_err(),
-                "{bad} accepted"
-            );
-        }
+    fn files_from_before_still_load() {
+        let base = "public_url = \"https://x\"\n[sign_in]\nlocal = true\n";
+        let old = "[gateway]\ndir = \"g\"\nidle_s = 60\nudp_ports = [47850, 47881]\n";
+        let c = Config::parse(&format!("{base}{old}")).unwrap();
+        assert!(c.phones.enabled && c.phones.dir == std::path::Path::new("g"));
+        let c = Config::parse(&format!("{base}[phones]\nenabled = false\n")).unwrap();
+        assert!(!c.phones.enabled);
     }
 }

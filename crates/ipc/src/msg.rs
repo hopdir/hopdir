@@ -711,7 +711,7 @@ pub struct Status {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build_date: Option<String>,
     /// ffmpeg for playing any video on the phone and the TV (ADR 0070);
-    /// none until the daemon has looked, and on the server's gateways.
+    /// none until the daemon has looked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media: Option<Box<MediaInfo>>,
 }

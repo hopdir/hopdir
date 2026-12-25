@@ -5,7 +5,7 @@
 //! Removing a device closes its open connections (revocation).
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     sync::{
         Arc, RwLock,
         atomic::{AtomicBool, Ordering},
@@ -29,9 +29,9 @@ pub struct AllowList {
 #[derive(Debug)]
 struct Inner {
     keys: RwLock<HashSet<PublicKey>>,
-    /// Phones let in by their gateways (ADR 0095): the phone's key and its
-    /// gateway's. Good only while the gateway itself is allowed.
-    phones: RwLock<HashMap<PublicKey, PublicKey>>,
+    /// The account's phones and TVs, by their own keys (ADR 0106): let in to
+    /// the phone server only.
+    phones: RwLock<HashSet<PublicKey>>,
     /// Bumped on every change, so connection owners can re-check.
     generation: watch::Sender<u64>,
     /// The pairing window is open: any device may connect to pair
@@ -87,39 +87,32 @@ impl AllowList {
         self.bump();
     }
 
-    /// Lets the phone behind `gateway` connect with `phone`, its own key, and
-    /// [`hopdir_proto::PHONE_ALPN`] (ADR 0095). The key it had before is
-    /// revoked.
-    pub fn allow_phone(&self, phone: PublicKey, gateway: PublicKey) {
+    /// Replaces the phones, which may connect with
+    /// [`hopdir_proto::PHONE_ALPN`] only. A phone left out is cut off.
+    pub fn set_phones(&self, keys: impl IntoIterator<Item = PublicKey>) {
+        let next: HashSet<PublicKey> = keys.into_iter().collect();
         let changed = {
             let mut phones = self
                 .inner
                 .phones
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            // One phone cannot take over the key of another.
-            if phones.get(&phone).is_some_and(|g| *g != gateway) {
-                return;
-            }
-            let before = phones.len();
-            phones.retain(|k, g| k == &phone || *g != gateway);
-            phones.insert(phone, gateway).is_none() || phones.len() != before
+            let changed = *phones != next;
+            *phones = next;
+            changed
         };
         if changed {
             self.bump();
         }
     }
 
-    /// The gateway of a phone that may connect; `None` once the gateway is
-    /// no longer allowed.
-    pub fn phone_gateway(&self, phone: &PublicKey) -> Option<PublicKey> {
-        let gateway = *self
-            .inner
+    /// Whether `key` is a phone that may connect.
+    pub fn is_phone(&self, key: &PublicKey) -> bool {
+        self.inner
             .phones
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(phone)?;
-        self.contains(&gateway).then_some(gateway)
+            .contains(key)
     }
 
     /// Opens or closes the pairing window: while open, any device may
@@ -186,7 +179,7 @@ impl EndpointHooks for AllowHook {
         }
         // A phone's key opens the phone server and nothing else (ADR 0095).
         let allowed = if conn.alpn() == hopdir_proto::PHONE_ALPN {
-            self.0.phone_gateway(&remote).is_some()
+            self.0.is_phone(&remote)
         } else {
             self.0.contains(&remote)
         };
@@ -227,28 +220,21 @@ mod tests {
     }
 
     #[test]
-    fn a_phone_is_let_in_while_its_gateway_is() {
+    fn a_phone_is_not_a_device() {
         let list = AllowList::default();
-        let [gateway, other, old, new] = [(); 4].map(|()| DeviceKey::generate().public());
-        list.replace([gateway, other]);
-        list.allow_phone(old, gateway);
-        assert_eq!(list.phone_gateway(&old), Some(gateway));
-        // It is not a device: it may not speak Hopdir's own protocol.
-        assert!(!list.contains(&old));
-        // Another gateway cannot claim it.
-        list.allow_phone(old, other);
-        assert_eq!(list.phone_gateway(&old), Some(gateway));
-        // The app started again, with a new key.
+        let [computer, phone] = [(); 2].map(|()| DeviceKey::generate().public());
+        list.replace([computer]);
         let mut rx = list.subscribe();
-        rx.borrow_and_update();
-        list.allow_phone(new, gateway);
+        list.set_phones([phone]);
         assert!(rx.has_changed().unwrap());
-        assert_eq!(list.phone_gateway(&old), None);
-        assert_eq!(list.phone_gateway(&new), Some(gateway));
+        assert!(list.is_phone(&phone) && !list.is_phone(&computer));
+        // It may not speak Hopdir's own protocol.
+        assert!(!list.contains(&phone));
         rx.borrow_and_update();
-        list.allow_phone(new, gateway);
+        list.set_phones([phone]);
         assert!(!rx.has_changed().unwrap());
-        list.replace([other]);
-        assert_eq!(list.phone_gateway(&new), None);
+        // Signed out: whoever holds its connection hears of it.
+        list.set_phones([]);
+        assert!(rx.has_changed().unwrap() && !list.is_phone(&phone));
     }
 }

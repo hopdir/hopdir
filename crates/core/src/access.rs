@@ -14,7 +14,7 @@ use crate::{Home, devices::write_atomic};
 /// One device's entry.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
-    /// Its id: the public key of a computer or of a phone's gateway, or
+    /// Its id: the public key of a computer or a phone of the account, or
     /// `phone-…` for a phone paired on the home network.
     pub id: String,
     /// Its name when the entry was made, for whoever reads the file.

@@ -80,8 +80,7 @@ HelloReject  { reason: u16, versions: {min, max}, software: String, message: Str
   | 2 | `CHUNK_HASHES` |
   | 3 | `ZSTD` |
   | 4 | `MEDIA`: the `MEDIA_*` requests (ADR 0070) |
-  | 5 | `HOME_ROUTE`: the `HOME_ROUTE` request (ADR 0077) |
-  | 6 | `PHONE_ROUTE`: the `PHONE_ROUTE` request (ADR 0095) |
+  | 5, 6 | not used again: requests for phones before ADR 0106 |
   | 63 | `WRITE`: the write requests and the `ACCESS` event (ADR 0075, ADR 0076) |
 
 - **Reject reasons:** `1` version unsupported, `2` not allowed, `3` shutting down.
@@ -110,8 +109,7 @@ HelloReject  { reason: u16, versions: {min, max}, software: String, message: Str
 | `0x010A` | `CHUNK_HASHES` | `{handle}` → `ChunkList {version, chunks: [(len: u32, blake3: [u8; 32])]}` | needs `CHUNK_HASHES`; §8 |
 | `0x010B` | `LIST_SHARES` | `{}` → `SharesList {shares: [ShareInfo {name, attr}]}` | |
 | `0x010C` | `READ_PACKED` | same body as `READ` → packed blocks | **data stream only**; needs `ZSTD`; §8 |
-| `0x010D` | `HOME_ROUTE` | `{}` → `HomeRoute {addresses: [String], port: u16, ca: bytes, token: String}` | needs `HOME_ROUTE`; for phone gateways only; §11 |
-| `0x010E` | `PHONE_ROUTE` | `{key: [u8; 32]}` → `PhoneRoute {node: [u8; 32], relay: Option<String>, addresses: [String], token: String}` | needs `PHONE_ROUTE`; for phone gateways only; §11 |
+| `0x010D`, `0x010E` | | | not used again: requests for phones before ADR 0106 |
 | `0x0201` | `WRITE` | `{node, offset: u64, len: u32}`, then `len` raw bytes → `Done {attr}` | **data stream only**; §10 |
 | `0x0202` | `FSYNC` | `{node}` → `Done {attr}` | §10 |
 | `0x0203` | `CREATE` | `{node, exclusive: bool, mode: Option<u32>}` → `Done {attr}` | §10 |
@@ -230,7 +228,7 @@ Decided in ADR 0026.
 
 ## 9. Media (milestone 17, ADR 0070)
 
-A computer adapts a video the player cannot play into HLS while it plays. These requests carry it between the computer and the gateway or phone server, which serve it to the player over HTTP.
+A computer adapts a video the player cannot play into HLS while it plays. These requests carry it between two computers; a phone or TV asks the computer's phone server for the same over HTTP (§11).
 
 - **`MEDIA_PROBE`** answers what the file contains (container, length, video, audio and subtitle streams) and the subtitle files next to it (`Movie.srt`, `Movie.bg.forced.srt`, …). ffprobe opens only that file, through the `file` protocol and real media formats only.
 - **`MEDIA_OPEN`** starts a session. The app chose the streams and what to convert; the computer checks each against the probe: streams must exist, a subtitle file must be one the probe found next to the video, at most 32 subtitle tracks. The answer's session id is 32 lowercase hex digits from 128 random bits. Players fetch HLS without credentials, so the id is the key.
@@ -257,8 +255,17 @@ Decided in ADR 0075 and ADR 0076. Needs capability `WRITE` on both sides.
 
 **Unfinished files.** A name that begins with `.hopdir-part-` is a file on its way: left out of listings, and removed by the owner when it is older than a day.
 
-## 11. The way home for phones
+## 11. Phones and TVs
 
-Decided in ADR 0077. A phone's gateway sends `HOME_ROUTE {}`; any other device gets `PERMISSION_DENIED`. The owner starts its phone server (ADR 0037) if it is not running and answers with its private IPv4 addresses, the HTTPS port, its certificate authority (DER) and a bearer token for that gateway's phone. The token opens the owner's own shares only, with the rights of the gateway's key. It is never stored and ends with the owner's process, or when the gateway leaves the account.
+Decided in ADR 0106. The app makes an Ed25519 key, keeps it in the device's secure storage and never sends it anywhere. When it signs in, it gives the server the public half and proves that it holds the key by signing the server's challenge. The server lists it for the account's computers as a phone, apart from the devices.
 
-**From other networks (ADR 0095).** The app makes an iroh key pair at every start and gives the server the public half. The gateway passes it on with `PHONE_ROUTE {key}`. The owner then accepts that key, for as long as the gateway is in the account and until the gateway names another one, on the ALPN `hopdir/phone/1` only, and answers with its own key, its relay, its known addresses and the token above. On that ALPN there is no `HELLO`: every bidirectional stream the phone opens is one HTTP/1.1 connection to the phone server. The token is still required, and it must be the one of that phone's gateway. Pairing (`/v1/app/pair`) is not offered there. The server's relay admits the phone's key as its gateway's device. Without a direct path the connection stays on the relay, which carries only encrypted packets (ADR 0105).
+A computer accepts a phone's key on the ALPN `hopdir/phone/2` only, never on `hopdir`, and only while the account lists it. On that ALPN there is no `HELLO`:
+
+1. The phone opens one unidirectional stream with 64 ASCII characters it made up at its start, and ends it. A connection without them is closed after 10 s.
+2. Every bidirectional stream the phone opens then is one HTTP/1.1 connection to the computer's phone server (ADR 0037). Each request carries those characters as its bearer token, or gets `401`. The key already proves who the phone is; the token keeps other apps on the phone, which can reach the app's local port, from using the connection. Players fetch an adapted video by its session id (§9).
+
+The phone reaches the computer's own shares only, and reads only until the computer's user allows more (ADR 0076). Pairing (`/v1/app/pair`) is not offered there.
+
+The phone learns from the server which computers are online, with their public keys, relay and addresses, and dials them itself. The connection starts through the relay and moves to a direct path when there is one; without one it stays on the relay (ADR 0105), which carries only encrypted packets. There is no way through the server: it has no key a computer accepts, and no call for files or their names.
+
+Computers no longer accept the devices of kind `gateway` through which servers before ADR 0106 opened files for phones.

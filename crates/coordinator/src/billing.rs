@@ -2,7 +2,7 @@
 //! a self-hosted server never checks anything. When on, an account may use
 //! the server during its free trial (from its creation) and while its
 //! subscription is paid; after that the device API, the relay and the phone
-//! gateway refuse it with `402 Payment Required`. The home network keeps
+//! API refuse it with `402 Payment Required`. The home network keeps
 //! working without the server, so nothing local is taken away.
 
 use axum::http::StatusCode;
