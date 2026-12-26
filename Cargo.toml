@@ -5,7 +5,7 @@ members = ["crates/*"]
 exclude = ["third_party"]
 
 [workspace.package]
-version = "0.1.24"
+version = "0.1.25"
 edition = "2024"
 rust-version = "1.97"
 repository = "https://github.com/hopdir/hopdir"
@@ -23,6 +23,7 @@ ring = "0.17"
 zstd = { version = "0.14", default-features = false }
 hopdir-proto = { path = "crates/proto" }
 hopdir-net = { path = "crates/net" }
+hopdir-trust = { path = "crates/trust" }
 hopdir-serve = { path = "crates/server" }
 hopdir-cache = { path = "crates/cache" }
 hopdir-vfs = { path = "crates/vfs" }
@@ -89,7 +90,7 @@ hex = "0.4"
 iroh-base = "1.6"
 jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto", "use_pem"] }
 lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "tokio1", "tokio1-rustls", "builder", "ring", "webpki-roots"] }
-reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "form", "cookies"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "http2", "json", "form", "cookies"] }
 sha2 = "0.11"
 time = "0.3"
 netwatch = "0.20"

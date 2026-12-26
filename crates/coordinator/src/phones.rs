@@ -80,6 +80,7 @@ pub async fn login_start(
     Ok(Json(app::LoginStarted {
         nonce,
         challenge,
+        confirms: true,
         verification_uri_complete: format!("{uri}?code={code}"),
         verification_uri: uri,
         user_code: code,
@@ -172,7 +173,7 @@ pub async fn login_poll(
     Ok(Json(match l.status.as_str() {
         "pending" if l.expires_at > crate::now() => app::LoginPollResult::Pending,
         "denied" => app::LoginPollResult::Denied,
-        "approved" => match api::approve(&app, &l, "phone").await? {
+        "approved" => match api::approve(&app, &l, "phone", req.confirms).await? {
             Some(a) => app::LoginPollResult::Approved {
                 token: a.token,
                 device_name: a.device.name,
@@ -186,7 +187,7 @@ pub async fn login_poll(
 
 /// The calling phone, also when its account's trial or subscription has
 /// ended: deleting the account must stay possible.
-async fn any_phone_from(app: &App, headers: &HeaderMap) -> ApiResult<Device> {
+pub(crate) async fn any_phone_from(app: &App, headers: &HeaderMap) -> ApiResult<Device> {
     phones_on(app)?;
     let device = api::device_from(app, headers).await?;
     if device.is_computer() {

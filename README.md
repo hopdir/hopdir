@@ -36,6 +36,7 @@ The details are in the [protocol specification](docs/protocol.md).
 |---|---|
 | [`proto`](crates/proto) | Wire protocol types, versioning and encoding ([spec](docs/protocol.md)) |
 | [`net`](crates/net) | Peer-to-peer networking over QUIC: connections and streams |
+| [`trust`](crates/trust) | The account's signed list of devices, and confirming a new one from an old one |
 | [`server`](crates/server) | Serving shared folders: file access, path safety, watcher, leases |
 | [`cache`](crates/cache) | The encrypted on-disk block cache and metadata index |
 | [`vfs`](crates/vfs) | The virtual file system and the mount on each OS |

@@ -18,6 +18,7 @@ workspace = true
 [dependencies]
 hopdir-proto.workspace = true
 hopdir-ipc.workspace = true
+hopdir-trust.workspace = true
 argon2.workspace = true
 base64.workspace = true
 axum.workspace = true
@@ -44,6 +45,8 @@ url.workspace = true
 webpki-roots.workspace = true
 
 [dev-dependencies]
+# A stand-in for Apple's push service, which speaks HTTP/2 only.
+axum = { workspace = true, features = ["http2"] }
 hopdir-core.workspace = true
 iroh.workspace = true
 hopdir-phone-link.workspace = true

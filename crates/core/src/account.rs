@@ -169,6 +169,7 @@ mod tests {
         assert!(a.saved_devices(&home).is_none());
         let list = DeviceList {
             phones: Vec::new(),
+            trust: None,
             account: "a@b".into(),
             you: "d".into(),
             devices: Vec::new(),

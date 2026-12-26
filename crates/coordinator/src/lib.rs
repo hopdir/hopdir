@@ -12,9 +12,11 @@ pub mod billing;
 pub mod config;
 pub mod phones;
 pub mod presence;
+pub mod push;
 pub mod relay;
 pub mod secret;
 pub mod store;
+pub mod trust;
 pub mod web;
 
 use std::{net::SocketAddr, ops::Deref, sync::Arc, time::Duration};
@@ -49,6 +51,9 @@ pub enum StartError {
     /// The database.
     #[error(transparent)]
     Store(#[from] StoreError),
+    /// Another setting.
+    #[error(transparent)]
+    Config(#[from] config::ConfigError),
     /// A sign-in method's settings.
     #[error(transparent)]
     Auth(#[from] auth::AuthError),
@@ -77,6 +82,8 @@ pub struct AppInner {
     pub oidc: Vec<auth::Oidc>,
     /// GitHub, if configured.
     pub github: Option<auth::GitHub>,
+    /// Apple's and Google's push services, if configured.
+    pub push: Arc<push::Push>,
     /// E-mail links, if configured.
     pub mailer: Option<auth::Mailer>,
     attempts: web::Attempts,
@@ -114,6 +121,7 @@ impl App {
             config.relay.url.clone(),
             config.billing.clone(),
         );
+        let push = Arc::new(push::Push::new(&config.push)?);
         phones::forget_old_keys(&config.phones.dir);
         Ok(Self(Arc::new(AppInner {
             presence,
@@ -121,6 +129,7 @@ impl App {
             states: auth::States::default(),
             oidc,
             github,
+            push,
             mailer,
             attempts: web::Attempts::default(),
             new_installs: api::NewInstalls::default(),
@@ -159,6 +168,7 @@ impl App {
             states: a.states.clone(),
             oidc: a.oidc.clone(),
             github: a.github.clone(),
+            push: a.push.clone(),
             mailer: a.mailer.clone(),
             attempts: web::Attempts::default(),
             new_installs: api::NewInstalls::default(),
@@ -201,6 +211,7 @@ impl App {
             .route("/v1/login/poll", post(api::login_poll))
             .route("/v1/devices", get(api::devices))
             .route("/v1/devices/{id}/revoke", post(api::revoke_device))
+            .route("/v1/trust", get(trust::view).post(trust::post))
             .route("/v1/logout", post(api::logout))
             .route("/v1/events", get(api::events))
             .route("/v1/stats", post(api::stats))
@@ -209,6 +220,7 @@ impl App {
             .route("/v1/app/login/apple", post(phones::login_apple))
             .route("/v1/app/key", post(phones::set_key))
             .route("/v1/app/computers", get(phones::computers))
+            .route("/v1/app/push", get(push::available).post(push::set))
             .route("/v1/app/account", get(phones::account))
             .route("/v1/app/account/delete", post(phones::account_delete))
             .route("/v1/app/{*old}", any(phones::gone))

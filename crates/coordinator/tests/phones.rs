@@ -17,7 +17,7 @@ use hopdir_core::{
     ipc::{Event, Request, Response, app},
 };
 use hopdir_phone_link::{Links, Way};
-use hopdir_proto::coord::{LOGIN_PROOF_PREFIX, PHONE_KEY_PROOF_PREFIX};
+use hopdir_proto::coord::{LOGIN_PROOF_PREFIX, PHONE_KEY_PROOF_PREFIX, TrustAct, TrustState};
 use serde_json::json;
 
 const EMAIL: &str = "owner@example.com";
@@ -168,7 +168,7 @@ fn proof(links: &Links, prefix: &[u8], text: &str) -> String {
 }
 
 /// Signs a phone in with the key in `links`, as the app does it.
-async fn phone(coord: &Coordinator, links: &Links) -> Phone {
+async fn phone(coord: &Coordinator, links: &Links, pc: &Arc<Daemon>) -> Phone {
     let (http, base) = (http(), format!("http://{}", coord.addr()));
     let started: app::LoginStarted = http
         .post(format!("{base}/v1/app/login/start"))
@@ -191,7 +191,7 @@ async fn phone(coord: &Coordinator, links: &Links) -> Phone {
     let poll = async |poll_token: &str, signature: String| {
         let r = http
             .post(format!("{base}/v1/app/login/poll"))
-            .json(&json!({ "poll_token": poll_token, "signature": signature }))
+            .json(&json!({ "poll_token": poll_token, "signature": signature, "confirms": true }))
             .send()
             .await
             .unwrap();
@@ -216,7 +216,85 @@ async fn phone(coord: &Coordinator, links: &Links) -> Phone {
     };
     assert_eq!(account, EMAIL);
     assert_eq!(poll(&started.poll_token, signature()).await, expired);
-    Phone { http, base, token }
+    let phone = Phone { http, base, token };
+    confirm(pc, &phone, links, Trust::new(links, "signed_in")).await;
+    phone
+}
+
+/// The app's side of ADR 0107, with the library's one call.
+struct Trust {
+    keeper: String,
+    last: serde_json::Value,
+}
+
+impl Trust {
+    fn new(links: &Links, how: &str) -> Self {
+        let mut t = Self {
+            keeper: String::new(),
+            last: json!(null),
+        };
+        t.step(links, &json!(how));
+        t
+    }
+
+    fn step(&mut self, links: &Links, input: &serde_json::Value) {
+        let had = (!self.keeper.is_empty()).then_some(self.keeper.as_str());
+        self.last = serde_json::from_str(&links.trust(had, &input.to_string())).unwrap();
+        assert!(self.last.get("error").is_none(), "{}", self.last);
+        self.keeper = self.last["keeper"].to_string();
+    }
+
+    /// Sends what the last step asked for, and looks again.
+    async fn send(&mut self, phone: &Phone, links: &Links) {
+        for p in self.last["posts"].as_array().unwrap().clone() {
+            let g = phone.send("POST", "/v1/trust", p).await;
+            assert!(matches!(g.status, 200 | 409), "{}", g.status);
+        }
+        let g = phone.get("/v1/trust", None).await;
+        assert_eq!(g.status, 200);
+        let view: serde_json::Value = serde_json::from_slice(&g.body).unwrap();
+        self.step(links, &json!({ "view": view }));
+    }
+}
+
+/// What `d` says of itself in its account.
+async fn trust_state(d: &Arc<Daemon>) -> TrustState {
+    let Ok(Response::Status(s)) = d.call(Request::Status, |_| {}).await else {
+        panic!()
+    };
+    s.account.unwrap().trust.unwrap()
+}
+
+/// Confirms `phone` from the computer `pc`, comparing the codes.
+async fn confirm(pc: &Arc<Daemon>, phone: &Phone, links: &Links, mut t: Trust) {
+    let act = async |act| pc.call(Request::Trust { act }, |_| {}).await.unwrap();
+    let limit = Duration::from_secs(20);
+    let mut device = String::new();
+    until("the phone at the computer", limit, async || {
+        t.send(phone, links).await;
+        let w = trust_state(pc).await.waiting.pop();
+        w.map(|w| device = w.id).is_some()
+    })
+    .await;
+    act(TrustAct::Approve {
+        device: device.clone(),
+    })
+    .await;
+    until("the same code", limit, async || {
+        t.send(phone, links).await;
+        let theirs = trust_state(pc).await.waiting.pop().and_then(|w| w.code);
+        theirs.is_some_and(|c| t.last["state"]["code"] == json!(c))
+    })
+    .await;
+    act(TrustAct::Answer { device, same: true }).await;
+    t.step(links, &json!({ "act": { "do": "joined", "same": true } }));
+    until("the phone confirmed", limit, async || {
+        t.send(phone, links).await;
+        t.last["state"]["stand"] == "in"
+    })
+    .await;
+    let known = json!([pc.instance().id().to_string()]);
+    assert_eq!(t.last["computers"], known);
 }
 
 /// Where `c` is, for the link.
@@ -303,7 +381,7 @@ async fn a_phone_reaches_the_computer_with_its_own_key() {
     let pc_home = Home::at(dirs.path().join("pc"));
     let pc = computer(&coord, pc_home.clone(), &folder).await;
     let links = Links::new();
-    let phone = phone(&coord, &links).await;
+    let phone = phone(&coord, &links, &pc).await;
     let (direct, port) = link(&phone, &links, false).await;
     assert_eq!(links.way(port), Some(Way::SameNetwork));
 
@@ -428,7 +506,7 @@ async fn a_phone_changes_files_when_allowed() {
     std::fs::create_dir_all(&folder).unwrap();
     let pc = computer(&coord, Home::at(dirs.path().join("pc")), &folder).await;
     let links = Links::new();
-    let phone = phone(&coord, &links).await;
+    let phone = phone(&coord, &links, &pc).await;
     let (direct, _) = link(&phone, &links, false).await;
     let allow = async |access| {
         let device = "iPhone".to_owned();
@@ -505,7 +583,7 @@ async fn a_phone_without_a_direct_path_uses_the_relay() {
     std::fs::write(folder.join("big.bin"), &big).unwrap();
     let pc = computer(&coord, Home::at(dirs.path().join("pc")), &folder).await;
     let links = Links::new().relay_only();
-    let phone = phone(&coord, &links).await;
+    let phone = phone(&coord, &links, &pc).await;
     let (relayed, port) = link(&phone, &links, true).await;
     assert_eq!(links.way(port), Some(Way::Relay));
     let file = format!("/v1/app/file?path={}", q("pc/Docs/big.bin"));
@@ -573,9 +651,16 @@ async fn an_older_phone_gets_its_own_key() {
     assert_eq!(give(&phone, &links, signed(&servers)).await, 403);
     assert_eq!(give(&phone, &links, signed(&links)).await, 204);
     assert_eq!(give(&phone, &links, signed(&links)).await, 204);
+    // The computers have not heard of this key, so it is confirmed like a
+    // new device (ADR 0107).
+    let mut t = Trust::new(&links, "before");
+    t.send(&phone, &links).await;
+    assert_eq!(t.last["state"]["stand"], "unsure");
+    t.step(&links, &json!({ "act": { "do": "ask_again" } }));
+    confirm(&pc, &phone, &links, t).await;
     let (direct, _) = link(&phone, &links, false).await;
     assert_eq!(direct.get("/v1/app/devices", None).await.status, 200);
-    let second = self::phone(&coord, &Links::new()).await;
+    let second = self::phone(&coord, &Links::new(), &pc).await;
     let taken = proof(&links, PHONE_KEY_PROOF_PREFIX, &second.token);
     assert_eq!(give(&second, &links, taken).await, 409);
     // The key the server had opens nothing.
@@ -599,7 +684,7 @@ async fn a_tv_fetches_the_shared_video_from_the_phone() {
     std::fs::write(folder.join("a.mp4"), &film).unwrap();
     let pc = computer(&coord, Home::at(dirs.path().join("pc")), &folder).await;
     let links = Links::new();
-    let phone = phone(&coord, &links).await;
+    let phone = phone(&coord, &links, &pc).await;
     let (_, port) = link(&phone, &links, false).await;
 
     let home = "127.0.0.1".parse().unwrap();
@@ -682,7 +767,7 @@ async fn a_phone_plays_a_video_the_computer_adapts() {
     .unwrap();
     let pc = computer(&coord, Home::at(dirs.path().join("pc")), &folder).await;
     let links = Links::new();
-    let server = phone(&coord, &links).await;
+    let server = phone(&coord, &links, &pc).await;
     // The computer itself, as the app reaches it.
     let (phone, port) = link(&server, &links, false).await;
     let info_url = format!("/v1/app/media/info?path={}", q("pc/Films/Old film.avi"));

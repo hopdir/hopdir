@@ -22,6 +22,7 @@
 pub mod android;
 pub mod ffi;
 pub mod share;
+mod trust;
 
 use std::{
     collections::HashMap,
@@ -206,6 +207,12 @@ impl Links {
     /// Signs `message` (hex): proof to the server that the app has the key.
     pub fn sign(&self, message: &[u8]) -> String {
         hex(&self.key.sign(message).to_bytes())
+    }
+
+    /// One step of confirming devices (ADR 0107): `keeper` is what the last
+    /// step answered under that name, `input` what happened, both JSON.
+    pub fn trust(&self, keeper: Option<&str>, input: &str) -> String {
+        trust::step(&self.key, keeper, input)
     }
 
     /// The bearer token of every request over the links. It is new with every

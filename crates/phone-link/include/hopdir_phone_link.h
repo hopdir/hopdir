@@ -31,6 +31,11 @@ char *hopdir_link_token(void);
 /// The signature of `message` with the key in use, hex.
 char *hopdir_link_sign(const char *message);
 
+/// One step of confirming devices (ADR 0107; see src/trust.rs): `keeper` is
+/// what the last step returned under that name (may be NULL), `input` and the
+/// answer are JSON. Pure: keeps nothing itself, but signs with the key in use.
+char *hopdir_link_trust(const char *keeper, const char *input);
+
 void hopdir_link_free(char *string);
 
 /// Links to the computer with the key `node`, through `relay` (may be NULL)

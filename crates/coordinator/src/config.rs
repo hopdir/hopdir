@@ -48,12 +48,70 @@ pub struct Config {
     /// Phones and TVs; `[gateway]` in files from before ADR 0106.
     #[serde(default, alias = "gateway")]
     pub phones: PhonesConfig,
+    /// Telling phones that a new device waits (ADR 0108); off by default.
+    #[serde(default)]
+    pub push: PushConfig,
     /// Charging for the use of this server (ADR 0083); off by default.
     #[serde(default)]
     pub billing: BillingConfig,
     /// Counting installations (ADR 0085); off by default.
     #[serde(default)]
     pub stats: StatsConfig,
+}
+
+/// Push notifications (ADR 0108). Apple and Google accept only the keys of
+/// whoever publishes the app, so another server can use this only with its
+/// own build of the apps.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PushConfig {
+    /// iPhones and iPads.
+    #[serde(default)]
+    pub apple: Option<ApplePush>,
+    /// Android.
+    #[serde(default)]
+    pub google: Option<GooglePush>,
+}
+
+/// Apple Push Notification service.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApplePush {
+    /// Apple developer team id.
+    pub team_id: String,
+    /// Id of a key for the Apple Push Notifications service.
+    pub key_id: String,
+    /// The key (`.p8`, PEM).
+    pub private_key_file: PathBuf,
+    /// The app's bundle id.
+    #[serde(default = "default_push_app_id")]
+    pub app_id: String,
+    /// `https://api.sandbox.push.apple.com` for development builds.
+    #[serde(default = "default_apple_push_url")]
+    pub url: String,
+}
+
+fn default_push_app_id() -> String {
+    "com.hopdir.app".to_owned()
+}
+
+fn default_apple_push_url() -> String {
+    "https://api.push.apple.com".to_owned()
+}
+
+/// Firebase Cloud Messaging.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GooglePush {
+    /// The key file of a Firebase service account (JSON).
+    pub service_account_file: PathBuf,
+    /// Another address (tests).
+    #[serde(default = "default_google_push_url")]
+    pub url: String,
+}
+
+fn default_google_push_url() -> String {
+    "https://fcm.googleapis.com".to_owned()
 }
 
 /// Counting installations (ADR 0085): official releases send a random

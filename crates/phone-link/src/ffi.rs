@@ -133,6 +133,21 @@ pub unsafe extern "C" fn hopdir_link_sign(message: *const c_char) -> *mut c_char
     string(&links().sign(message.as_bytes()))
 }
 
+/// One step of confirming devices ([`Links::trust`]), JSON in and out;
+/// `keeper` is null the first time. Free it with [`hopdir_link_free`].
+///
+/// # Safety
+/// The strings are null or valid C strings during the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hopdir_link_trust(
+    keeper: *const c_char,
+    input: *const c_char,
+) -> *mut c_char {
+    // SAFETY: the caller's promise for each.
+    let (keeper, input) = unsafe { (text(keeper), text(input)) };
+    string(&links().trust(keeper.as_deref(), &input.unwrap_or_default()))
+}
+
 /// Frees a string from this library.
 ///
 /// # Safety

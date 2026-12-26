@@ -38,6 +38,10 @@ struct Inner {
     /// account id → device id → session.
     accounts: HashMap<String, HashMap<String, Session>>,
     next_serial: u64,
+    /// account id → the newest list sent to it, by the order in which the
+    /// lists were begun.
+    told: HashMap<String, u64>,
+    next_list: u64,
 }
 
 /// The presence table.
@@ -138,6 +142,12 @@ impl Presence {
     /// Cuts a device off at once (after revocation): its channel gets
     /// [`ServerEvent::Revoked`] and closes; the others get the new list.
     pub async fn revoke(&self, account_id: &str, device_id: &str) -> Result<(), StoreError> {
+        self.cut(account_id, device_id);
+        self.broadcast(account_id).await
+    }
+
+    /// The same, without telling the others.
+    pub fn cut(&self, account_id: &str, device_id: &str) {
         let session = self
             .lock()
             .accounts
@@ -146,12 +156,15 @@ impl Presence {
         if let Some(s) = session {
             let _ = s.tx.send(ServerEvent::Revoked);
         }
-        self.broadcast(account_id).await
     }
 
     /// Cuts off every device of a deleted account at once.
     pub fn revoke_account(&self, account_id: &str) {
-        let sessions = self.lock().accounts.remove(account_id);
+        let sessions = {
+            let mut inner = self.lock();
+            inner.told.remove(account_id);
+            inner.accounts.remove(account_id)
+        };
         for s in sessions.into_iter().flat_map(HashMap::into_values) {
             let _ = s.tx.send(ServerEvent::Revoked);
         }
@@ -164,7 +177,16 @@ impl Presence {
         email: &str,
         you: &str,
     ) -> Result<DeviceList, StoreError> {
-        let devices = self.store.devices(account_id).await?;
+        let trust = self.store.trust_view(account_id).await?;
+        // Those not confirmed yet are only in `trust`: computers from before
+        // ADR 0107 would let them in.
+        let devices: Vec<Device> = self
+            .store
+            .devices(account_id)
+            .await?
+            .into_iter()
+            .filter(|d| !d.waiting)
+            .collect();
         let plan = billing::access(&self.store, &self.billing, account_id, crate::now())
             .await?
             .plan();
@@ -204,16 +226,29 @@ impl Presence {
             phones,
             relay: self.relay.clone(),
             plan,
+            trust: Some(trust),
         })
     }
 
     /// Sends the current list to every online device of the account.
     pub async fn broadcast(&self, account_id: &str) -> Result<(), StoreError> {
+        let turn = {
+            let mut inner = self.lock();
+            inner.next_list += 1;
+            inner.next_list
+        };
         let Some(account) = self.store.account(account_id).await? else {
             return Ok(());
         };
         let base = self.device_list(account_id, &account.email, "").await?;
-        let inner = self.lock();
+        let mut inner = self.lock();
+        // One begun later has gone out: this one may be older than it.
+        if inner.told.get(account_id).is_some_and(|t| *t > turn) {
+            return Ok(());
+        }
+        if inner.accounts.contains_key(account_id) {
+            inner.told.insert(account_id.to_owned(), turn);
+        }
         if let Some(m) = inner.accounts.get(account_id) {
             for (id, s) in m {
                 let mut list = base.clone();
@@ -235,6 +270,7 @@ impl Presence {
             m.remove(&online.device_id);
             if m.is_empty() {
                 inner.accounts.remove(&online.account_id);
+                inner.told.remove(&online.account_id);
             }
             true
         } else {

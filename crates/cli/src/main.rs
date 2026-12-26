@@ -10,7 +10,7 @@
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
 use std::{
-    io::Write as _,
+    io::{IsTerminal as _, Write as _},
     path::{Path, PathBuf},
     process::ExitCode,
     time::{Duration, Instant},
@@ -22,6 +22,7 @@ use clap::{Args, Parser, Subcommand};
 use hopdir_ipc::{
     Access, Client, CopySummary, DeviceInfo, EntryInfo, Event, Request, Response, paths, summary,
 };
+use hopdir_proto::coord::{TrustAct, TrustStand, TrustState, TrustWaiting};
 use serde::Serialize;
 
 #[derive(Parser)]
@@ -209,6 +210,20 @@ enum Command {
         #[arg(long)]
         name: Option<String>,
     },
+    /// Approve a new device of your account: both show the same code. On a
+    /// device that is new itself, goes on with its own approval.
+    Approve {
+        /// On the new device: type the recovery code instead.
+        #[arg(long, conflicts_with = "start_over")]
+        recovery_code: bool,
+        /// On the new device, with neither another device nor the recovery
+        /// code: sign out every other device and start the account over.
+        #[arg(long)]
+        start_over: bool,
+    },
+    /// Make a new recovery code, which approves a new device when all others
+    /// are lost. The one before stops working.
+    RecoveryCode,
     /// Sign this device out and remove it from the account.
     Logout,
     /// Start Hopdir if it is not running: the app (in the tray) on
@@ -948,6 +963,11 @@ async fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::Login { server, name } => login(&c, server, name).await,
+        Command::Approve {
+            recovery_code,
+            start_over,
+        } => approve(&c, recovery_code, start_over).await,
+        Command::RecoveryCode => recovery_code(&c).await,
         Command::Logout => match call(&c, Request::Logout).await? {
             Response::LoggedOut { server_notified } => {
                 println!("signed out");
@@ -998,7 +1018,183 @@ async fn login(c: &Client, server: Option<String>, name: Option<String>) -> Resu
         "signed in as {} on {}; this device is {:?}",
         a.email, a.server, a.device_name
     );
+    // Its place in the account is known a moment later.
+    for _ in 0..50 {
+        let t = trust(c).await?;
+        if t.stand == TrustStand::In {
+            if !t.recovery {
+                println!();
+                recovery_code(c).await?;
+            }
+            return Ok(());
+        }
+        if t.asked {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    if !std::io::stdin().is_terminal() {
+        println!(
+            "Now approve this device from one you already have: run `hopdir approve` on both."
+        );
+        return Ok(());
+    }
+    join(c).await
+}
+
+async fn trust(c: &Client) -> Result<TrustState> {
+    let Response::Status(s) = call(c, Request::Status).await? else {
+        return Err("unexpected answer".into());
+    };
+    s.account
+        .and_then(|a| a.trust)
+        .ok_or_else(|| "not signed in (`hopdir login`)".into())
+}
+
+async fn trust_act(c: &Client, act: TrustAct) -> Result<Option<String>> {
+    match call(c, Request::Trust { act }).await? {
+        Response::Trust { recovery_code } => Ok(recovery_code),
+        r => Err(unexpected(&r)),
+    }
+}
+
+/// Asks on the terminal and reads a line.
+async fn ask(question: &str) -> Result<String> {
+    print!("{question} ");
+    let _ = std::io::stdout().flush();
+    let line = tokio::task::spawn_blocking(|| {
+        let mut l = String::new();
+        std::io::stdin().read_line(&mut l).map(|_| l)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+    Ok(line.trim().to_owned())
+}
+
+async fn yes(question: &str) -> Result<bool> {
+    let a = ask(&format!("{question} [y/N]")).await?;
+    Ok(matches!(a.as_str(), "y" | "Y" | "yes"))
+}
+
+async fn recovery_code(c: &Client) -> Result<()> {
+    let code = trust_act(c, TrustAct::NewRecovery)
+        .await?
+        .ok_or("no code came back")?;
+    println!("Your recovery code:\n\n    {code}\n");
+    println!("Keep it somewhere safe, such as a password manager. If you lose all your devices,");
+    println!("it approves a new one. It is shown only now and Hopdir keeps no copy; an older code");
+    println!("no longer works.");
     Ok(())
+}
+
+/// `hopdir approve` (ADR 0107).
+async fn approve(c: &Client, with_code: bool, start_over: bool) -> Result<()> {
+    if with_code {
+        let code = ask("Recovery code:").await?;
+        trust_act(c, TrustAct::UseRecovery { code }).await?;
+        return join(c).await;
+    }
+    if start_over {
+        println!("Every other device is signed out and must be approved again from this one.");
+        if yes("Start the account over?").await? {
+            trust_act(c, TrustAct::Reset).await?;
+            println!("Done. This is now the account's first device.\n");
+            recovery_code(c).await?;
+        }
+        return Ok(());
+    }
+    if trust(c).await?.stand != TrustStand::In {
+        return join(c).await;
+    }
+    let waiting = trust(c).await?.waiting;
+    if waiting.is_empty() {
+        println!("No device waits to be approved. Sign in on the new device first.");
+    }
+    for w in waiting {
+        if !yes(&format!(
+            "{} ({}) asks to join your account. Is it yours?",
+            w.name, w.os
+        ))
+        .await?
+        {
+            continue;
+        }
+        let device = w.id;
+        trust_act(
+            c,
+            TrustAct::Approve {
+                device: device.clone(),
+            },
+        )
+        .await?;
+        println!("Waiting for the new device…");
+        let code = loop {
+            let t = trust(c).await?;
+            let now = t.waiting.into_iter().find(|n| n.id == device && n.begun);
+            match now {
+                None => return Err(t.problem.unwrap_or_else(|| "the device is gone".into())),
+                Some(TrustWaiting { code: Some(c), .. }) => break c,
+                Some(_) => tokio::time::sleep(Duration::from_millis(300)).await,
+            }
+        };
+        println!("\n    {code}\n");
+        let same = yes(&format!("Does {} show the same code?", w.name)).await?;
+        trust_act(c, TrustAct::Answer { device, same }).await?;
+        if same {
+            println!("Approved. Answer yes on {} as well.", w.name);
+        } else {
+            println!("Not approved; that device is signed out.");
+        }
+    }
+    Ok(())
+}
+
+/// This device's own approval, until it is over.
+async fn join(c: &Client) -> Result<()> {
+    let mut told = false;
+    let mut shown = None;
+    loop {
+        let t = trust(c).await?;
+        if t.stand == TrustStand::In {
+            println!("This device is approved.");
+            return Ok(());
+        }
+        if !t.asked && t.problem.is_none() {
+            trust_act(c, TrustAct::AskAgain).await?;
+        }
+        if let Some(p) = &t.problem {
+            println!("{p}");
+            if !yes("Ask for a new code?").await? {
+                return Ok(());
+            }
+            trust_act(c, TrustAct::AskAgain).await?;
+            continue;
+        }
+        if !told {
+            told = true;
+            if t.others_old {
+                println!("Update Hopdir on a device you already have; it approves this one.");
+            }
+            println!(
+                "Open Hopdir on a device you already have (or run `hopdir approve` there) and"
+            );
+            println!("approve this one. No other device? Press Ctrl+C, then run");
+            println!("`hopdir approve --recovery-code` or, without that code, `--start-over`.");
+        }
+        if let (Some(code), false) = (&t.code, t.same)
+            && shown.as_ref() != Some(code)
+        {
+            shown = Some(code.clone());
+            println!("\n    {code}\n");
+            let same = yes("Does the other device show the same code?").await?;
+            trust_act(c, TrustAct::Joined { same }).await?;
+            if same {
+                println!("Waiting for the other device…");
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
 }
 
 /// `hopdir pair`: opens the pairing window and asks about each device that

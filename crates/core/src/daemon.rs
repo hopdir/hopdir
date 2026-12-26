@@ -19,7 +19,7 @@ use hopdir_ipc::{
     Handler, Listener, MediaInfo, Request, Response, ShareInfo, Status,
 };
 use hopdir_net::{DeviceKey, PathKind};
-use hopdir_proto::coord::DeviceList;
+use hopdir_proto::coord::{DeviceList, TrustKind};
 use hopdir_serve::media::{Tools, ToolsError};
 use iroh::{EndpointAddr, PublicKey};
 use tokio::sync::{Notify, mpsc};
@@ -35,6 +35,8 @@ use crate::{
     phone::PhoneClient,
     sharing,
 };
+
+mod trust;
 
 /// What hosts the daemon's logic (ADR 0035).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -103,6 +105,8 @@ struct Cloud {
     /// The account's phones and TVs, with their names: they may connect to
     /// the phone server, and are never dialed or listed.
     phones: Vec<(PublicKey, String)>,
+    /// The server's last list, and whether it is the copy from disk.
+    last: Option<(DeviceList, bool)>,
     /// The channel and the task that applies its events.
     tasks: Vec<tokio::task::JoinHandle<()>>,
     /// The account's plan, on a server that charges (ADR 0083).
@@ -136,6 +140,14 @@ pub struct Daemon {
     pairing: crate::pair::Pairing,
     cloud: Mutex<Cloud>,
     cloud_connected: AtomicBool,
+    /// Which devices of the account this one believes in (ADR 0107), while
+    /// signed in. Locked after `cloud`, never before it.
+    trust: Mutex<Option<hopdir_trust::Keeper>>,
+    /// Held while something about it is sent.
+    trust_turn: tokio::sync::Mutex<()>,
+    /// Held while the devices are worked out and given to the node, so that
+    /// an older answer never lands on a newer one.
+    applying: Mutex<()>,
     /// Where the cache key is kept, if the cache is on.
     cache_key: Mutex<Option<KeySource>>,
     /// Every AI agent call (README §11a).
@@ -233,6 +245,9 @@ impl Daemon {
             agent_log,
             cloud: Mutex::default(),
             cloud_connected: AtomicBool::new(false),
+            trust: Mutex::new(None),
+            trust_turn: tokio::sync::Mutex::new(()),
+            applying: Mutex::new(()),
             cache_key: Mutex::new(None),
             mounted: tokio::sync::Mutex::new(None),
             paused: AtomicBool::new(false),
@@ -289,6 +304,7 @@ impl Daemon {
             me.apply_keep_awake(true);
         }
         if let Some(a) = account {
+            me.trust_begin(&a, false);
             me.start_cloud(a);
         }
         if role == Role::Desktop
@@ -1032,6 +1048,12 @@ impl Daemon {
     /// Applies `devices.toml` plus the account's devices to the node. A
     /// manual entry wins over an account device with the same key or name.
     fn apply_devices(&self) -> Result<(), String> {
+        let _alone = lock(&self.applying);
+        self.apply_devices_now()
+    }
+
+    /// Only with `applying` held.
+    fn apply_devices_now(&self) -> Result<(), String> {
         let mut book = DeviceBook::load(&self.home.devices_file()).map_err(|e| e.to_string())?;
         let cloud = lock(&self.cloud);
         for d in &cloud.devices {
@@ -1058,12 +1080,23 @@ impl Daemon {
     /// Takes the account's device list. `saved` is the copy from disk, used
     /// while the server cannot be reached: its devices are dialed at their
     /// last known addresses, and nothing is said of when they were seen.
+    ///
+    /// The server says who is signed in and where; whom to let in and connect
+    /// to is not its decision (ADR 0107).
     fn on_device_list(&self, list: &DeviceList, saved: bool) {
+        let _alone = lock(&self.applying);
+        self.on_device_list_now(list, saved);
+    }
+
+    /// Only with `applying` held.
+    fn on_device_list_now(&self, list: &DeviceList, saved: bool) {
         let me = self.inst.id();
+        let allows = self.trust_allows();
         let mut devices = Vec::new();
         let phones = list
             .phones
             .iter()
+            .filter(|p| allows.has(&p.public_key, TrustKind::Phone))
             .filter_map(|p| Some((p.public_key.parse().ok()?, p.name.clone())))
             .collect();
         let mut seen = Vec::new();
@@ -1077,6 +1110,10 @@ impl Daemon {
             // An older server's way to read files for a phone: not let in
             // (ADR 0106).
             if !d.kind.is_device() {
+                continue;
+            }
+            if !allows.has(&d.public_key, TrustKind::Computer) {
+                tracing::info!(device = %d.name, "not approved in this account; left out");
                 continue;
             }
             if !saved {
@@ -1104,15 +1141,26 @@ impl Daemon {
             cloud.seen = seen;
             cloud.devices = devices;
             cloud.phones = phones;
+            cloud.last = Some((list.clone(), saved));
         }
-        if let Err(e) = self.apply_devices() {
+        if let Err(e) = self.apply_devices_now() {
             tracing::warn!(error = %e, "applying the account's devices failed");
+        }
+    }
+
+    /// The same list again, after what this device believes has changed.
+    fn apply_last_list(&self) {
+        let _alone = lock(&self.applying);
+        let last = lock(&self.cloud).last.clone();
+        if let Some((list, saved)) = last {
+            self.on_device_list_now(&list, saved);
         }
     }
 
     // ---- coordinator ------------------------------------------------------
 
     fn start_cloud(self: &Arc<Self>, account: Account) {
+        lock(&self.cloud).account = Some(account.clone());
         // The last list first, so the account's devices are reachable on the
         // home network before the server answers, or when it never does.
         if let Some(list) = account.saved_devices(&self.home) {
@@ -1148,6 +1196,9 @@ impl Daemon {
                             relay.clone_from(&list.relay);
                             d.use_relay(relay.as_deref()).await;
                         }
+                        if let Some(view) = list.trust.clone() {
+                            d.trust_heard(view);
+                        }
                         d.on_device_list(&list, false);
                         if let Some(a) = lock(&d.cloud).account.clone()
                             && let Err(e) = a.save_devices(&d.home, &list)
@@ -1175,7 +1226,6 @@ impl Daemon {
         });
         {
             let mut cloud = lock(&self.cloud);
-            cloud.account = Some(account);
             for old in std::mem::replace(&mut cloud.tasks, vec![sync, consumer]) {
                 old.abort();
             }
@@ -1218,9 +1268,11 @@ impl Daemon {
             cloud.keys.clear();
             cloud.seen.clear();
             cloud.phones.clear();
+            cloud.last = None;
             cloud.plan = None;
             cloud.ended = None;
         }
+        self.trust_forget();
         self.refresh_self_name();
         self.cloud_connected.store(false, Ordering::Relaxed);
         if let Err(e) = self.apply_devices() {
@@ -1274,8 +1326,10 @@ impl Daemon {
             device_name: account.device_name.clone(),
             connected: false,
             plan: None,
+            trust: self.trust_state(),
             ended: None,
         };
+        self.trust_begin(&account, true);
         self.start_cloud(account);
         Ok(Response::LoggedIn(info))
     }
@@ -1429,6 +1483,7 @@ impl Daemon {
             device_name: a.device_name.clone(),
             connected: self.cloud_connected.load(Ordering::Relaxed),
             plan: cloud.plan.clone(),
+            trust: self.trust_state(),
             ended: cloud.ended.clone(),
         })
     }
@@ -2011,6 +2066,7 @@ impl Daemon {
             }
             Request::Login { server, name } => self.login(server, name, &events).await,
             Request::Logout => self.logout().await,
+            Request::Trust { act } => self.trust_act(act).await,
             Request::Mount { path } => self.mount(path).await,
             Request::Unmount => self.unmount().await,
             Request::PhonePair => self.phone_pair().await,

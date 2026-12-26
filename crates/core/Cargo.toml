@@ -23,6 +23,7 @@ hopdir-serve.workspace = true
 hopdir-cache.workspace = true
 hopdir-vfs.workspace = true
 hopdir-ipc.workspace = true
+hopdir-trust.workspace = true
 iroh.workspace = true
 serde.workspace = true
 thiserror.workspace = true

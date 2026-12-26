@@ -100,6 +100,19 @@ pub extern "system" fn Java_com_hopdir_tunnel_Native_sign<'a>(
     string(&env, &ffi::links().sign(message.as_bytes()))
 }
 
+/// `hopdir_link_trust`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_hopdir_tunnel_Native_trust<'a>(
+    mut env: JNIEnv<'a>,
+    _: JClass<'a>,
+    keeper: JString<'a>,
+    input: JString<'a>,
+) -> jstring {
+    let keeper = text(&mut env, &keeper);
+    let input = text(&mut env, &input).unwrap_or_default();
+    string(&env, &ffi::links().trust(keeper.as_deref(), &input))
+}
+
 /// Connects and answers with the local port, or throws an `IOException`.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_hopdir_tunnel_Native_open<'a>(

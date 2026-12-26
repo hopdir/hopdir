@@ -17,6 +17,9 @@ crate-type = ["staticlib", "rlib"]
 
 [dependencies]
 hopdir-proto.workspace = true
+hopdir-trust.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 # Not the workspace's entry: its default features include
 # `fast-apple-datapath`, which calls private Apple functions that the App
 # Store does not accept, and the port mapper, which a phone has no use for.

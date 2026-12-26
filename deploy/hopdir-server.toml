@@ -70,3 +70,13 @@ local = true
 # [sign_in.github]
 # client_id = "…"
 # client_secret = "env:HOPDIR_GITHUB_SECRET"
+
+# Notifications on phones when a new device waits to be approved. Only for
+# your own build of the phone app; see docs/self-hosting.md.
+# [push.apple]
+# team_id = "…"
+# key_id = "…"
+# private_key_file = "/data/apns.p8"
+# app_id = "com.example.app"
+# [push.google]
+# service_account_file = "/data/firebase.json"

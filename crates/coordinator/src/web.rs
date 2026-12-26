@@ -712,6 +712,7 @@ pub async fn activate_post(
     }
     let msg = if approve {
         "<p>Done. Your device is signing in now; you can close this page.</p>\
+         <p class=muted>If you have other devices, approve it on one of them too: open Hopdir there and compare the codes.</p>\
          <button type=button class=primary id=close hidden>Close this tab</button>"
     } else {
         "<p>The device was refused.</p>"
@@ -753,6 +754,7 @@ pub async fn devices_page(State(app): State<App>, headers: HeaderMap) -> Page {
                 name = esc(&d.name),
                 os = esc(os_name(&d.os)),
                 state = match d.kind.as_str() {
+                    _ if d.waiting => "waits for your approval on another device",
                     "phone" => "signed in",
                     "gateway" => "update the Hopdir app on it",
                     _ if app.presence.is_online(&s.account.id, &d.id) => "online",

@@ -41,7 +41,15 @@ pub fn device_state(d: &DeviceInfo) -> String {
             "offline{}",
             d.last_error
                 .as_ref()
-                .map(|e| format!(" ({e})"))
+                .map(|e| {
+                    // The text `AllowList` closes with (hopdir-net): that
+                    // device's list does not have this one, or not yet.
+                    if e.contains("device not allowed") {
+                        " (it has not let this device in yet)".to_owned()
+                    } else {
+                        format!(" ({e})")
+                    }
+                })
                 .unwrap_or_default()
         )
     }

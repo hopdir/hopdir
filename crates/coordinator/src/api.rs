@@ -207,6 +207,7 @@ pub async fn login_start(
         challenge,
         interval_s: POLL_INTERVAL_S,
         expires_in_s: LOGIN_TTL_S as u64,
+        confirms: true,
     }))
 }
 
@@ -254,15 +255,30 @@ pub(crate) struct Approved {
 }
 
 /// Completes an approved sign-in: registers the device as `kind` and gives
-/// it a token. `None` if the sign-in was already used.
+/// it a token. `None` if the sign-in was already used. `confirms`: it can be
+/// confirmed from another device (ADR 0107), and waits for that if there are
+/// others.
 pub(crate) async fn approve(
     app: &App,
     l: &crate::store::LoginRequest,
     kind: &str,
+    confirms: bool,
 ) -> ApiResult<Option<Approved>> {
     let Some(account_id) = l.account_id.clone() else {
         return Ok(None);
     };
+    let others = app
+        .store
+        .devices(&account_id)
+        .await?
+        .iter()
+        .any(|d| d.public_key != l.device_public_key);
+    if others && !confirms && !app.store.trust_chain(&account_id).await?.is_empty() {
+        return Err(Fail::new(
+            StatusCode::GONE,
+            "Update Hopdir on this device: new devices are now approved from one you already have.",
+        ));
+    }
     if !app.store.finish_login(&l.code).await? {
         return Ok(None);
     }
@@ -277,6 +293,12 @@ pub(crate) async fn approve(
             now(),
         )
         .await?;
+    if confirms {
+        app.store.begin_trust(&device, others).await?;
+        if others {
+            crate::push::waiting(app, &device);
+        }
+    }
     let token = secret::token("hdt_");
     app.store
         .add_device_token(&device.id, &secret::hash(&token))
@@ -339,7 +361,7 @@ pub async fn login_poll(
     let r = match l.status.as_str() {
         "pending" if l.expires_at > t => LoginPollResult::Pending,
         "denied" => LoginPollResult::Denied,
-        "approved" => match approve(&app, &l, "device").await? {
+        "approved" => match approve(&app, &l, "device", req.confirms).await? {
             Some(a) => LoginPollResult::Approved {
                 device_token: a.token,
                 device_id: a.device.id,

@@ -77,6 +77,9 @@ pub struct LoginStarted {
     pub interval_s: u64,
     /// Seconds until the code expires.
     pub expires_in_s: u64,
+    /// The server keeps the account's signed list of devices (ADR 0107).
+    #[serde(default)]
+    pub confirms: bool,
 }
 
 /// `POST /v1/login/poll`.
@@ -86,6 +89,10 @@ pub struct LoginPoll {
     pub poll_token: String,
     /// Signature by the device key over `LOGIN_PROOF_PREFIX || challenge`.
     pub signature: String,
+    /// This device can be confirmed from another one (ADR 0107); older ones
+    /// cannot join an account that asks for it.
+    #[serde(default)]
+    pub confirms: bool,
 }
 
 /// Answer to [`LoginPoll`].
@@ -208,6 +215,10 @@ pub struct DeviceList {
     /// none on servers that do not, such as self-hosted ones.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<Plan>,
+    /// The account's signed list of devices (ADR 0107); none from an older
+    /// server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust: Option<TrustView>,
 }
 
 /// An account's access to a server that charges for its use (ADR 0083).
@@ -250,6 +261,8 @@ pub enum ClientEvent {
 }
 
 /// Messages from the coordinator on the event WebSocket.
+// One is held at a time, so its size does not matter.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerEvent {
@@ -266,6 +279,222 @@ pub enum ServerEvent {
 pub struct ApiError {
     /// Human-readable reason.
     pub error: String,
+}
+
+/// `GET /v1/trust`, the answer to [`TrustPost`], and part of [`DeviceList`]:
+/// what the server says of the account's devices (ADR 0107). The devices
+/// check `chain` themselves and believe nothing else here.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustView {
+    /// The signed list, oldest entry first; empty before the first device
+    /// that can sign one.
+    #[serde(default)]
+    pub chain: Vec<TrustEntry>,
+    /// Every signed-in device of the account, confirmed or not.
+    #[serde(default)]
+    pub devices: Vec<TrustDevice>,
+}
+
+/// One entry of the signed list. `hopdir-trust` makes and checks them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustEntry {
+    /// What changes, as JSON; signed as it is.
+    pub body: String,
+    /// The public key that signed it.
+    pub signer: String,
+    /// Its signature (hex).
+    pub signature: String,
+    /// A new recovery key's own signature of the same (hex).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof: Option<String>,
+}
+
+/// A signed-in device, as the server describes it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustDevice {
+    /// Id at the coordinator.
+    pub id: String,
+    /// Name, unique in the account.
+    pub name: String,
+    /// Operating system.
+    pub os: String,
+    /// Public key.
+    pub public_key: String,
+    /// What it signed in as.
+    pub kind: TrustKind,
+    /// It asks to be confirmed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask: Option<TrustAsk>,
+}
+
+/// What a key may do in the account.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrustKind {
+    /// Serve files and open those of other computers.
+    Computer,
+    /// Open files of the computers (a phone or a TV).
+    Phone,
+}
+
+/// A device asking to be confirmed, and how far that is. Both sides then
+/// show the same short code.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustAsk {
+    /// Fixes `nonce` before the other device has chosen its own.
+    pub commit: String,
+    /// From the device that confirms it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offer: Option<TrustOffer>,
+    /// Told only after the offer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nonce: Option<String>,
+}
+
+/// The confirming device's side.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustOffer {
+    /// Its public key.
+    pub by: String,
+    /// Its random part of the code.
+    pub nonce: String,
+    /// The last entry of the list it knows.
+    pub head: String,
+}
+
+/// `POST /v1/trust`; answered with a [`TrustView`]. `409` means that the
+/// list or the ask has changed meanwhile: look again.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "do", rename_all = "snake_case")]
+pub enum TrustPost {
+    /// Adds an entry to the signed list.
+    Append {
+        /// It must follow the last one.
+        entry: TrustEntry,
+    },
+    /// The caller asks to be confirmed, from the beginning.
+    Ask {
+        /// See [`TrustAsk::commit`].
+        commit: String,
+    },
+    /// The caller begins to confirm another device.
+    Offer {
+        /// Its id.
+        device: String,
+        /// The ask it answers.
+        commit: String,
+        /// See [`TrustOffer::nonce`].
+        nonce: String,
+        /// See [`TrustOffer::head`].
+        head: String,
+    },
+    /// The caller, being confirmed, shows its random part.
+    Reveal {
+        /// See [`TrustAsk::nonce`].
+        nonce: String,
+    },
+    /// The caller is confirmed and knows it.
+    Settle,
+    /// The codes differ: signs that device out.
+    Refuse {
+        /// Its id.
+        device: String,
+    },
+    /// The caller has neither another device nor the recovery code: removes
+    /// every other device and the list, and starts a new one.
+    Reset,
+}
+
+/// What the user does about the account's devices (ADR 0107); in the local
+/// API and in the phone and TV apps.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "do", rename_all = "snake_case")]
+pub enum TrustAct {
+    /// Begins to confirm the device with this id.
+    Approve {
+        /// Its id.
+        device: String,
+    },
+    /// Whether the device being confirmed shows the same code.
+    Answer {
+        /// The device's id.
+        device: String,
+        /// The codes are the same.
+        same: bool,
+    },
+    /// On the new device: whether the other one shows the same code.
+    Joined {
+        /// The codes are the same.
+        same: bool,
+    },
+    /// On the new device: asks again, with a new code.
+    AskAgain,
+    /// Makes a new recovery code; an older one stops working.
+    NewRecovery,
+    /// On the new device: confirms it with the recovery code.
+    UseRecovery {
+        /// As the user typed it.
+        code: String,
+    },
+    /// On the new device: starts over without the others.
+    Reset,
+}
+
+/// Where this device stands in its account, for the user.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustState {
+    /// See [`TrustStand`].
+    pub stand: TrustStand,
+    /// This device has asked to be confirmed.
+    #[serde(default)]
+    pub asked: bool,
+    /// While this device is being confirmed: the code to compare.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    /// The user said here that the codes are the same.
+    #[serde(default)]
+    pub same: bool,
+    /// The recovery code can confirm this device, or a next one.
+    #[serde(default)]
+    pub recovery: bool,
+    /// No other device can confirm this one before its Hopdir is updated.
+    #[serde(default)]
+    pub others_old: bool,
+    /// Devices that ask to be confirmed.
+    #[serde(default)]
+    pub waiting: Vec<TrustWaiting>,
+    /// What went wrong, if the user has to do something again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+}
+
+/// This device in its account.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrustStand {
+    /// Not confirmed yet: it opens nothing and lets nobody in.
+    New,
+    /// Confirmed.
+    In,
+    /// The server's list does not continue the one this device knows. It
+    /// keeps to the devices it knew until it is confirmed again.
+    Unsure,
+}
+
+/// A device that asks to be confirmed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustWaiting {
+    /// Its id.
+    pub id: String,
+    /// Its name, as it gave it.
+    pub name: String,
+    /// Its system.
+    pub os: String,
+    /// This device is confirming it.
+    pub begun: bool,
+    /// The code to compare, once both have done their part.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
 }
 
 /// How often the coordinator pings a device on the event channel.

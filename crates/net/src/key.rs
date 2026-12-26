@@ -86,6 +86,11 @@ impl DeviceKey {
         self.secret.sign(msg).to_bytes()
     }
 
+    /// The key itself, for what signs with it (`hopdir-trust`).
+    pub fn secret_key(&self) -> SecretKey {
+        self.secret.clone()
+    }
+
     pub(crate) fn secret(&self) -> &SecretKey {
         &self.secret
     }

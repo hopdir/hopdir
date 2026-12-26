@@ -90,6 +90,12 @@ impl Home {
         self.dir.join("account-devices.json")
     }
 
+    /// `trust.json`: the devices of the account this one believes in
+    /// (ADR 0107).
+    pub fn trust_file(&self) -> PathBuf {
+        self.dir.join("trust.json")
+    }
+
     /// `config.toml`.
     pub fn config_file(&self) -> PathBuf {
         self.dir.join("config.toml")

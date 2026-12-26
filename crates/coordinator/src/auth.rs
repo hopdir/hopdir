@@ -73,6 +73,15 @@ pub fn dummy_hash() -> &'static str {
 
 /// The HTTPS client for providers: rustls with ring and the Mozilla roots.
 pub fn http_client() -> reqwest::Client {
+    client(false)
+}
+
+/// The same for a service that speaks only HTTP/2.
+pub(crate) fn http2_client() -> reqwest::Client {
+    client(true)
+}
+
+fn client(http2: bool) -> reqwest::Client {
     let roots = rustls::RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
     };
@@ -82,7 +91,13 @@ pub fn http_client() -> reqwest::Client {
     let mut b = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
         .user_agent(concat!("hopdir-server/", env!("CARGO_PKG_VERSION")));
-    if let Ok(tls) = tls {
+    if http2 {
+        b = b.http2_prior_knowledge();
+    }
+    if let Ok(mut tls) = tls {
+        if http2 {
+            tls.alpn_protocols = vec![b"h2".to_vec()];
+        }
         b = b.tls_backend_preconfigured(tls);
     }
     b.build().unwrap_or_default()

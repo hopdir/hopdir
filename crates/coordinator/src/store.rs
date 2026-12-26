@@ -11,6 +11,8 @@ use sqlx::{
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions},
 };
 
+use hopdir_proto::coord::{TrustAsk, TrustDevice, TrustEntry, TrustKind, TrustOffer, TrustView};
+
 use crate::secret;
 
 /// Storage failure.
@@ -80,6 +82,9 @@ pub struct Device {
     /// `device` for a computer, `phone` for a phone or a TV (ADR 0106), or
     /// `gateway` for a phone whose app has not been updated since.
     pub kind: String,
+    /// It has signed in and waits to be confirmed from another device
+    /// (ADR 0107).
+    pub waiting: bool,
 }
 
 impl Device {
@@ -87,6 +92,17 @@ impl Device {
     pub fn is_computer(&self) -> bool {
         self.kind == "device"
     }
+}
+
+/// A phone to tell about something (ADR 0108).
+#[derive(Clone, Debug, PartialEq, Eq, FromRow)]
+pub struct PushPhone {
+    /// The device's id.
+    pub id: String,
+    /// `ios` or `android`.
+    pub os: String,
+    /// Its address at Apple or Google.
+    pub push_token: String,
 }
 
 /// Installation counts (ADR 0085).
@@ -133,9 +149,49 @@ pub struct LoginRequest {
     pub expires_at: i64,
 }
 
+/// A device's row for [`Store::trust_view`].
+#[derive(FromRow)]
+struct TrustRow {
+    id: String,
+    name: String,
+    os: String,
+    public_key: String,
+    kind: String,
+    ask_commit: Option<String>,
+    ask_nonce: Option<String>,
+    offer_by: Option<String>,
+    offer_nonce: Option<String>,
+    offer_head: Option<String>,
+}
+
+impl TrustRow {
+    fn device(self) -> TrustDevice {
+        let offer = match (self.offer_by, self.offer_nonce, self.offer_head) {
+            (Some(by), Some(nonce), Some(head)) => Some(TrustOffer { by, nonce, head }),
+            _ => None,
+        };
+        TrustDevice {
+            kind: if self.kind == "phone" {
+                TrustKind::Phone
+            } else {
+                TrustKind::Computer
+            },
+            ask: self.ask_commit.map(|commit| TrustAsk {
+                commit,
+                offer,
+                nonce: self.ask_nonce,
+            }),
+            id: self.id,
+            name: self.name,
+            os: self.os,
+            public_key: self.public_key,
+        }
+    }
+}
+
 macro_rules! device_columns {
     () => {
-        "id, account_id, name, os, public_key, last_seen_at, revoked_at, kind"
+        "id, account_id, name, os, public_key, last_seen_at, revoked_at, kind, waiting"
     };
 }
 
@@ -524,6 +580,7 @@ impl Store {
             last_seen_at: Some(now),
             revoked_at: None,
             kind: kind.to_owned(),
+            waiting: false,
         })
     }
 
@@ -560,7 +617,7 @@ impl Store {
     /// already revoked.
     pub async fn revoke_device(&self, id: &str, now: i64) -> Result<bool> {
         let n = on_pool!(self, p => sqlx::query(
-            "UPDATE devices SET revoked_at = $1 WHERE id = $2 AND revoked_at IS NULL")
+            "UPDATE devices SET revoked_at = $1, push_token = NULL WHERE id = $2 AND revoked_at IS NULL")
             .bind(now).bind(id).execute(p).await?.rows_affected());
         on_pool!(self, p => sqlx::query("DELETE FROM device_tokens WHERE device_id = $1")
             .bind(id).execute(p).await?.rows_affected());
@@ -576,10 +633,154 @@ impl Store {
         Ok(())
     }
 
+    /// Where Apple or Google reach the phone `id`; `None` forgets it. Another
+    /// sign-in of the same phone no longer has it.
+    pub async fn set_push_token(&self, id: &str, token: Option<&str>) -> Result<()> {
+        on_pool!(self, p => sqlx::query("UPDATE devices SET push_token = NULL WHERE push_token = $1")
+            .bind(token).execute(p).await?.rows_affected());
+        on_pool!(self, p => sqlx::query("UPDATE devices SET push_token = $1 WHERE id = $2")
+            .bind(token).bind(id).execute(p).await?.rows_affected());
+        Ok(())
+    }
+
+    /// The account's phones that can approve a device and want to be told.
+    pub async fn push_tokens(&self, account_id: &str) -> Result<Vec<PushPhone>> {
+        Ok(on_pool!(self, p => sqlx::query_as(
+            "SELECT id, os, push_token FROM devices WHERE account_id = $1 \
+             AND revoked_at IS NULL AND NOT waiting AND push_token IS NOT NULL")
+            .bind(account_id).fetch_all(p).await?))
+    }
+
     /// Records contact with a device.
     pub async fn touch_device(&self, id: &str, now: i64) -> Result<()> {
         on_pool!(self, p => sqlx::query("UPDATE devices SET last_seen_at = $1 WHERE id = $2")
             .bind(now).bind(id).execute(p).await?.rows_affected());
+        Ok(())
+    }
+
+    // ---- the signed list of devices (ADR 0107) ---------------------------
+
+    /// The account's signed list, oldest entry first.
+    pub async fn trust_chain(&self, account_id: &str) -> Result<Vec<TrustEntry>> {
+        let rows: Vec<(String, String, String, Option<String>)> = on_pool!(self, p => sqlx::query_as(
+            "SELECT body, signer, signature, proof FROM trust_entries WHERE account_id = $1 ORDER BY seq")
+            .bind(account_id).fetch_all(p).await?);
+        Ok(rows
+            .into_iter()
+            .map(|(body, signer, signature, proof)| TrustEntry {
+                body,
+                signer,
+                signature,
+                proof,
+            })
+            .collect())
+    }
+
+    /// Adds the entry number `seq`, counted from 0. Returns false if another
+    /// one has that number already.
+    pub async fn add_trust_entry(
+        &self,
+        account_id: &str,
+        seq: usize,
+        e: &TrustEntry,
+    ) -> Result<bool> {
+        let seq = i64::try_from(seq).unwrap_or(i64::MAX);
+        let n = on_pool!(self, p => sqlx::query(
+            "INSERT INTO trust_entries (account_id, seq, body, signer, signature, proof) \
+             VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (account_id, seq) DO NOTHING")
+            .bind(account_id).bind(seq).bind(&e.body).bind(&e.signer).bind(&e.signature).bind(&e.proof)
+            .execute(p).await?.rows_affected());
+        Ok(n == 1)
+    }
+
+    /// The list, and every live device with its ask.
+    pub async fn trust_view(&self, account_id: &str) -> Result<TrustView> {
+        let rows: Vec<TrustRow> = on_pool!(self, p => sqlx::query_as(
+            "SELECT id, name, os, public_key, kind, ask_commit, ask_nonce, offer_by, offer_nonce, offer_head \
+             FROM devices WHERE account_id = $1 AND revoked_at IS NULL AND kind <> 'gateway' ORDER BY name")
+            .bind(account_id).fetch_all(p).await?);
+        Ok(TrustView {
+            chain: self.trust_chain(account_id).await?,
+            devices: rows.into_iter().map(TrustRow::device).collect(),
+        })
+    }
+
+    /// A device that can be confirmed has signed in. With `others` in the
+    /// account it waits; without, whatever list there was is of no use to
+    /// anyone.
+    pub async fn begin_trust(&self, d: &Device, others: bool) -> Result<()> {
+        if !others {
+            on_pool!(self, p => sqlx::query("DELETE FROM trust_entries WHERE account_id = $1")
+                .bind(&d.account_id).execute(p).await?.rows_affected());
+        }
+        on_pool!(self, p => sqlx::query(
+            "UPDATE devices SET waiting = $1, ask_commit = NULL, ask_nonce = NULL, \
+             offer_by = NULL, offer_nonce = NULL, offer_head = NULL WHERE id = $2")
+            .bind(others).bind(&d.id).execute(p).await?.rows_affected());
+        Ok(())
+    }
+
+    /// The device asks to be confirmed, from the beginning; the same ask sent
+    /// twice changes nothing.
+    pub async fn ask_trust(&self, device_id: &str, commit: &str) -> Result<()> {
+        on_pool!(self, p => sqlx::query(
+            "UPDATE devices SET ask_commit = $1, ask_nonce = NULL, \
+             offer_by = NULL, offer_nonce = NULL, offer_head = NULL \
+             WHERE id = $2 AND (ask_commit IS NULL OR ask_commit <> $1)")
+            .bind(commit).bind(device_id).execute(p).await?.rows_affected());
+        Ok(())
+    }
+
+    /// Another device begins to confirm `device_id`. Returns false if that
+    /// one asks anew or has answered an offer already.
+    pub async fn offer_trust(
+        &self,
+        account_id: &str,
+        device_id: &str,
+        commit: &str,
+        offer: &TrustOffer,
+    ) -> Result<bool> {
+        let n = on_pool!(self, p => sqlx::query(
+            "UPDATE devices SET offer_by = $1, offer_nonce = $2, offer_head = $3 \
+             WHERE id = $4 AND account_id = $5 AND ask_commit = $6 AND ask_nonce IS NULL \
+             AND revoked_at IS NULL")
+            .bind(&offer.by).bind(&offer.nonce).bind(&offer.head)
+            .bind(device_id).bind(account_id).bind(commit).execute(p).await?.rows_affected());
+        Ok(n == 1)
+    }
+
+    /// The device answers the offer. Returns false if there is none.
+    pub async fn reveal_trust(&self, device_id: &str, nonce: &str) -> Result<bool> {
+        let n = on_pool!(self, p => sqlx::query(
+            "UPDATE devices SET ask_nonce = $1 \
+             WHERE id = $2 AND offer_by IS NOT NULL AND (ask_nonce IS NULL OR ask_nonce = $1)")
+            .bind(nonce).bind(device_id).execute(p).await?.rows_affected());
+        Ok(n == 1)
+    }
+
+    /// A device's ask was refused.
+    pub async fn ask_none(&self, account_id: &str, device_id: &str) -> Result<()> {
+        on_pool!(self, p => sqlx::query(
+            "UPDATE devices SET ask_commit = NULL, ask_nonce = NULL, \
+             offer_by = NULL, offer_nonce = NULL, offer_head = NULL \
+             WHERE account_id = $1 AND id = $2")
+            .bind(account_id).bind(device_id).execute(p).await?.rows_affected());
+        Ok(())
+    }
+
+    /// The device is on the list and no longer waits. `done`: it no longer
+    /// asks either.
+    pub async fn settle_trust(&self, account_id: &str, public_key: &str, done: bool) -> Result<()> {
+        let q = if done {
+            "UPDATE devices SET waiting = FALSE, ask_commit = NULL, ask_nonce = NULL, \
+             offer_by = NULL, offer_nonce = NULL, offer_head = NULL \
+             WHERE account_id = $1 AND public_key = $2 AND revoked_at IS NULL"
+        } else {
+            "UPDATE devices SET waiting = FALSE \
+             WHERE account_id = $1 AND public_key = $2 AND revoked_at IS NULL"
+        };
+        on_pool!(self, p => sqlx::query(q)
+            .bind(account_id).bind(public_key).execute(p).await?.rows_affected());
         Ok(())
     }
 
@@ -595,7 +796,7 @@ impl Store {
 
     /// The live device a token belongs to.
     pub async fn device_for_token(&self, token_hash: &str, now: i64) -> Result<Option<Device>> {
-        let q = "SELECT d.id, d.account_id, d.name, d.os, d.public_key, d.last_seen_at, d.revoked_at, d.kind \
+        let q = "SELECT d.id, d.account_id, d.name, d.os, d.public_key, d.last_seen_at, d.revoked_at, d.kind, d.waiting \
                  FROM device_tokens t JOIN devices d ON d.id = t.device_id \
                  WHERE t.token_hash = $1 AND d.revoked_at IS NULL \
                  AND (t.expires_at IS NULL OR t.expires_at > $2)";

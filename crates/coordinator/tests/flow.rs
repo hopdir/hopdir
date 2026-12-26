@@ -106,6 +106,7 @@ async fn sign_in(c: &Coordinator, browser: &reqwest::Client, name: &str) -> Devi
     let poll = LoginPoll {
         poll_token: started.poll_token.clone(),
         signature: hex::encode(key.sign(&msg).to_bytes()),
+        confirms: false,
     };
     let poll_once = || async {
         http.post(format!("{}/v1/login/poll", base(c)))
@@ -123,6 +124,7 @@ async fn sign_in(c: &Coordinator, browser: &reqwest::Client, name: &str) -> Devi
     let forged = LoginPoll {
         poll_token: started.poll_token.clone(),
         signature: hex::encode(SecretKey::generate().sign(&msg).to_bytes()),
+        confirms: false,
     };
     let r = http
         .post(format!("{}/v1/login/poll", base(c)))

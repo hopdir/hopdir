@@ -7,6 +7,8 @@
 //! - `POST /v1/app/login/start` [`LoginStart`] → [`LoginStarted`]
 //! - `POST /v1/app/login/poll` [`LoginPoll`] → [`LoginPollResult`]
 //! - `POST /v1/app/key` [`PhoneKey`] → 204
+//! - `GET /v1/app/push` → [`PushInfo`] and `POST /v1/app/push` [`PushTo`] →
+//!   204: telling the phone that a new device waits (ADR 0108)
 //! - `GET /v1/app/computers` → [`Computers`] (online ones only, README §2)
 //! - `POST /v1/logout` → 204: signs the phone out
 //! - `GET /v1/app/account` → [`AccountInfo`] and
@@ -94,6 +96,9 @@ pub struct LoginStarted {
     /// (ADR 0064). Empty from servers before it.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub nonce: String,
+    /// The server keeps the account's signed list of devices (ADR 0107).
+    #[serde(default)]
+    pub confirms: bool,
 }
 
 /// Approves a sign-in with a native Sign in with Apple identity token
@@ -141,6 +146,28 @@ pub struct LoginPoll {
     /// The app's key over `LOGIN_PROOF_PREFIX || challenge` (hex).
     #[serde(default)]
     pub signature: String,
+    /// This app can be confirmed from another device (ADR 0107); older ones
+    /// cannot join an account that asks for it.
+    #[serde(default)]
+    pub confirms: bool,
+}
+
+/// The Android notification channel the server names (ADR 0108). The app
+/// makes it.
+pub const PUSH_CHANNEL: &str = "devices";
+
+/// `GET /v1/app/push`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushInfo {
+    /// This server can send notifications to this phone.
+    pub available: bool,
+}
+
+/// `POST /v1/app/push`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushTo {
+    /// What Apple (APNs, hex) or Google (FCM) gave the app.
+    pub token: String,
 }
 
 /// `POST /v1/app/key`: the key of an app that signed in before ADR 0106.

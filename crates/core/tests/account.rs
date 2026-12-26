@@ -14,6 +14,7 @@ use hopdir_core::{
     Daemon, Home, Settings,
     ipc::{Client, DeviceInfo, Event, Request, Response},
 };
+use hopdir_proto::coord::{TrustAct, TrustStand, TrustState};
 
 const EMAIL: &str = "owner@example.com";
 
@@ -107,6 +108,57 @@ async fn login(coord: &Coordinator, c: &Client, name: &str) -> Duration {
     started.elapsed()
 }
 
+async fn trust_state(c: &Client) -> TrustState {
+    match c.call(Request::Status).await.unwrap() {
+        Response::Status(s) => s.account.unwrap().trust.unwrap(),
+        r => panic!("{r:?}"),
+    }
+}
+
+async fn act(c: &Client, act: TrustAct) -> Option<String> {
+    match c.call(Request::Trust { act }).await.unwrap() {
+        Response::Trust { recovery_code } => recovery_code,
+        r => panic!("{r:?}"),
+    }
+}
+
+async fn stands(c: &Client, stand: TrustStand) {
+    until("its place in the account", LIMIT, async || {
+        (trust_state(c).await.stand == stand).then_some(())
+    })
+    .await;
+}
+
+const LIMIT: Duration = Duration::from_secs(20);
+
+/// Confirms `new` from `old`: both show the same code (ADR 0107).
+async fn confirm(old: &Client, new: &Client) {
+    let (w, _) = until("the new device at the old one", LIMIT, async || {
+        trust_state(old).await.waiting.pop()
+    })
+    .await;
+    let device = w.id;
+    act(
+        old,
+        TrustAct::Approve {
+            device: device.clone(),
+        },
+    )
+    .await;
+    let (a, _) = until("a code at the old one", LIMIT, async || {
+        trust_state(old).await.waiting.pop()?.code
+    })
+    .await;
+    let (b, _) = until("a code at the new one", LIMIT, async || {
+        trust_state(new).await.code
+    })
+    .await;
+    assert_eq!(a, b);
+    act(new, TrustAct::Joined { same: true }).await;
+    act(old, TrustAct::Answer { device, same: true }).await;
+    stands(new, TrustStand::In).await;
+}
+
 async fn devices(c: &Client) -> Vec<DeviceInfo> {
     match c.call(Request::Devices).await.unwrap() {
         Response::Devices { devices } => devices,
@@ -154,6 +206,14 @@ async fn devices_find_each_other_through_the_account() {
     let t1 = login(&coord, &dc, "desk").await;
     let t2 = login(&coord, &lc, "lap").await;
     println!("sign-in (code shown → token), with 2 s polling: {t1:?}, {t2:?}");
+
+    // Signing in is not enough (ADR 0107).
+    stands(&dc, TrustStand::In).await;
+    stands(&lc, TrustStand::New).await;
+    assert!(devices(&lc).await.is_empty() && devices(&dc).await.is_empty());
+    let t = Instant::now();
+    confirm(&dc, &lc).await;
+    println!("confirmed in {:?}", t.elapsed());
 
     // Already signed in: refused.
     let again = lc
@@ -389,6 +449,7 @@ async fn account_devices_stay_reachable_without_the_server() {
     }
     login(&coord, &dc, "desk").await;
     login(&coord, &lc, "lap").await;
+    confirm(&dc, &lc).await;
     until("desk online at lap", Duration::from_secs(20), async || {
         devices(&lc)
             .await
@@ -440,6 +501,147 @@ async fn account_devices_stay_reachable_without_the_server() {
     lap.task.await.unwrap().unwrap();
     dc.call(Request::Stop).await.unwrap();
     desk.task.await.unwrap().unwrap();
+}
+
+/// A database that lists a device nobody confirmed, as a compromised server
+/// would; the recovery code; and starting over (ADR 0107).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_confirmed_devices_get_in() {
+    let dirs = tempfile::tempdir().unwrap();
+    let coord = coordinator(dirs.path()).await;
+    let (desk, dc) = start(Home::at(dirs.path().join("desk"))).await;
+    let (lap, lc) = start(Home::at(dirs.path().join("lap"))).await;
+    let (nas, nc) = start(Home::at(dirs.path().join("nas"))).await;
+    login(&coord, &dc, "desk").await;
+    stands(&dc, TrustStand::In).await;
+    login(&coord, &lc, "lap").await;
+    stands(&lc, TrustStand::New).await;
+
+    // The server says that it is confirmed.
+    let store = &coord.app().store;
+    let account = store.account_by_email(EMAIL).await.unwrap().unwrap();
+    let lap_key = lap.daemon.instance().id();
+    store
+        .settle_trust(&account.id, &lap_key.to_string(), false)
+        .await
+        .unwrap();
+    coord.app().presence.broadcast(&account.id).await.unwrap();
+    until("the lie at desk", LIMIT, async || {
+        let text = std::fs::read_to_string(desk.home.account_devices_file()).ok()?;
+        let list: serde_json::Value = serde_json::from_str(&text).ok()?;
+        (list["list"]["devices"].as_array()?.len() == 2).then_some(())
+    })
+    .await;
+    assert!(devices(&dc).await.is_empty(), "let in on the server's word");
+    let known = desk.daemon.instance().devices();
+    assert!(known.by_key(&lap_key).is_none());
+
+    // The recovery code: made on one device, typed on a new one.
+    let code = act(&dc, TrustAct::NewRecovery).await.unwrap();
+    until("the recovery key at lap", LIMIT, async || {
+        trust_state(&lc).await.recovery.then_some(())
+    })
+    .await;
+    let wrong = TrustAct::UseRecovery {
+        code: format!(
+            "{}{}",
+            &code[..code.len() - 1],
+            if code.ends_with('0') { '1' } else { '0' }
+        ),
+    };
+    assert!(lc.call(Request::Trust { act: wrong }).await.is_err());
+    act(&lc, TrustAct::UseRecovery { code }).await;
+    stands(&lc, TrustStand::In).await;
+    until("lap at desk", LIMIT, async || {
+        devices(&dc).await.into_iter().find(|d| d.name == "lap")
+    })
+    .await;
+
+    // What each believes is on its disk: the same after a restart.
+    lc.call(Request::Stop).await.unwrap();
+    let home = lap.home.clone();
+    lap.task.await.unwrap().unwrap();
+    drop(lap.daemon);
+    let (lap, lc) = start(home).await;
+    stands(&lc, TrustStand::In).await;
+
+    // Neither another device nor the code: the others are signed out.
+    login(&coord, &nc, "nas").await;
+    stands(&nc, TrustStand::New).await;
+    act(&nc, TrustAct::Reset).await;
+    stands(&nc, TrustStand::In).await;
+    for (c, home) in [(&dc, &desk.home), (&lc, &lap.home)] {
+        until("signed out", LIMIT, async || {
+            match c.call(Request::Status).await.unwrap() {
+                Response::Status(s) if s.account.is_none() => Some(()),
+                _ => None,
+            }
+        })
+        .await;
+        assert!(!home.trust_file().exists());
+    }
+    // And come back like any other.
+    login(&coord, &dc, "desk").await;
+    confirm(&nc, &dc).await;
+    drop((desk, lap, nas));
+    coord.shutdown().await;
+}
+
+/// Devices that were in the account before ADR 0107 stay, without a code.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn devices_from_before_stay_in_the_account() {
+    let dirs = tempfile::tempdir().unwrap();
+    let coord = coordinator(dirs.path()).await;
+    let homes = ["desk", "lap"].map(|n| Home::at(dirs.path().join(n)));
+    for h in &homes {
+        let (d, c) = start(h.clone()).await;
+        login(&coord, &c, h.dir().file_name().unwrap().to_str().unwrap()).await;
+        c.call(Request::Stop).await.unwrap();
+        d.task.await.unwrap().unwrap();
+    }
+    // As the version before left it: no signed list anywhere, and each knows
+    // the other from the server's last list.
+    let store = &coord.app().store;
+    let account = store.account_by_email(EMAIL).await.unwrap().unwrap();
+    for d in store.devices(&account.id).await.unwrap() {
+        store.begin_trust(&d, false).await.unwrap();
+    }
+    let mut list = coord
+        .app()
+        .presence
+        .device_list(&account.id, EMAIL, "")
+        .await
+        .unwrap();
+    list.trust = None;
+    for h in &homes {
+        std::fs::remove_file(h.trust_file()).unwrap();
+        let a = hopdir_core::Account::load(h).unwrap().unwrap();
+        a.save_devices(h, &list).unwrap();
+    }
+    // Added while they were off, before the update: not known to them.
+    let stranger = "e36ac0bc42a6d98a8a4a43f3385062814d6afdb9a17144c4ff65ebe17d5ecdd8";
+    store
+        .register_device(&account.id, "x", "linux", stranger, "device", now())
+        .await
+        .unwrap();
+
+    let (desk, dc) = start(homes[0].clone()).await;
+    let (lap, lc) = start(homes[1].clone()).await;
+    for (c, other) in [(&dc, "lap"), (&lc, "desk")] {
+        until("the other device", LIMIT, async || {
+            let l = devices(c).await;
+            l.into_iter().find(|d| d.name == other && d.online)
+        })
+        .await;
+        stands(c, TrustStand::In).await;
+        assert!(devices(c).await.iter().all(|d| d.name != "x"));
+    }
+    until("one signed list", LIMIT, async || {
+        (!store.trust_chain(&account.id).await.unwrap().is_empty()).then_some(())
+    })
+    .await;
+    drop((desk, lap));
+    coord.shutdown().await;
 }
 
 /// On a server that charges (ADR 0083), a device whose account's trial has

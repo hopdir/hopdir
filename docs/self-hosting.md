@@ -59,6 +59,7 @@ hopdir login --server https://hopdir.example.com --name laptop
 
 It prints a code and a link. Open the link in any browser, sign in and approve. Then `hopdir devices` lists your other devices (marked `[account]`), and `hopdir ls <device>/<share>` works without `hopdir devices add`.
 
+- From the second device on, a new one must also be approved on a device you already have: open Hopdir there, or run `hopdir approve` on both, and compare the code. Your devices check this themselves; the server cannot add one. `hopdir recovery-code` makes a code that approves a new device when you have lost all others; keep it safe.
 - `https://hopdir.example.com/devices` lists your devices. **Remove** cuts a device off at once, and it signs itself out.
 - `hopdir logout` signs a device out and removes it from the account.
 - `https://hopdir.example.com/account/delete`, or **Settings › Delete account** in the phone app, deletes the account with its devices and signs them all out. Files on the computers stay. Your database backups still hold the account until you replace them.
@@ -69,10 +70,12 @@ It prints a code and a link. Open the link in any browser, sign in and approve. 
 The Hopdir phone and TV apps sign in to the same server and connect to your computers themselves, end-to-end encrypted, directly or through the relay (ADR 0106):
 
 - The app makes its own key and keeps it on the phone. The server knows only the public half and tells your computers to accept it. Files and their names never pass through the server in a form it can read, and it has no call for them.
-- The server does see your e-mail address, the names of your devices, when they are online, their IP addresses and how much data goes through the relay. It also tells your computers which devices belong to the account, so keep it as safe as your sign-in.
+- The server does see your e-mail address, the names of your devices, when they are online, their IP addresses and how much data goes through the relay. It cannot add a device to an account: the devices check that themselves (ADR 0107). It can remove one, so keep it safe all the same.
 - Without the relay (`[relay] enabled = false`), a phone reaches a computer only where a direct connection is possible.
 - **Remove** on the devices page signs the phone out, and your computers stop accepting it.
 - `[phones] enabled = false` lets no phone sign in; phones can then use only the home network.
+
+**Updating to a version with approval of new devices (after 0.1.24):** update the server first, then the computers and the apps. Devices already in the account stay in it. An older version can no longer be signed in to an account that has an updated device.
 
 **Updating from a version before 0.1.24:** update the server, the computers and the apps together. Older apps are told to update, and computers from 0.1.24 no longer accept the server's old keys for phones. The server deletes those keys at its first start (the folders with a `device.key` in `[gateway] dir`; the setting is needed only for that). Phones stay signed in, but give a phone full access again on each computer that had it (`hopdir access`). The UDP ports of `[gateway] udp_ports` can be closed in the firewall.
 
@@ -108,6 +111,23 @@ For GitHub, in GitHub › Settings › Developer settings › OAuth Apps: create
 For Apple, in the Apple Developer portal: create a Services ID (its `client_id`) with Sign in with Apple, your domain and the return URL above; and a key for Sign in with Apple (`key_id`, the `.p8` file). The apps also have an Apple button (ADR 0064): the desktop app and Android open the browser straight at Apple; the iPhone app uses Apple's own sheet and sends its token to `POST /v1/app/login/apple`. `app_ids` lists the app bundle ids whose tokens the server accepts (default `["com.hopdir.app"]`, the official app). When an account that uses Apple is deleted, Apple asks the user to confirm and the server revokes its access there; it stores no Apple tokens. For the iPhone app this needs a key of the team that owns the app, so on your own server its users see how to remove Hopdir in their Apple Account instead.
 
 `docker compose exec hopdir-server hopdir-server check` validates the file and the database without starting anything.
+
+## Notifications on phones
+
+A phone can get a notification when a new device waits to be approved (ADR 0108). Apple and Google accept only the keys of whoever publishes the app, so your own server can send them only to **your own build** of the phone app. Without this section the official apps work as usual and show the waiting device when opened; the desktop apps show their own notifications.
+
+```toml
+[push.apple]                     # a key for Apple Push Notifications service
+team_id = "…"
+key_id = "…"
+private_key_file = "/data/apns.p8"
+app_id = "com.example.app"       # your build's bundle id
+
+[push.google]                    # Firebase › Project settings › Service accounts
+service_account_file = "/data/firebase.json"
+```
+
+The text is always the same and names neither the device nor the account.
 
 ## PostgreSQL instead of SQLite
 

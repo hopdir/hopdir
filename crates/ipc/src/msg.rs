@@ -222,6 +222,12 @@ pub enum Request {
     /// Signs this device out: revokes it at the coordinator and forgets the
     /// account's devices.
     Logout,
+    /// Confirms a device of the account, or this one (ADR 0107); how it stands
+    /// is in [`AccountInfo::trust`]. Answers [`Response::Trust`].
+    Trust {
+        /// What the user does.
+        act: hopdir_proto::coord::TrustAct,
+    },
     /// Mounts the combined file system (README §9, ADR 0028) and mounts it
     /// again whenever the daemon starts, until [`Request::Unmount`].
     /// Answers [`Response::Mounted`].
@@ -574,6 +580,12 @@ pub enum Response {
         /// remove the device on the web page then).
         server_notified: bool,
     },
+    /// To [`Request::Trust`].
+    Trust {
+        /// The new recovery code. Shown to the user once and kept nowhere.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recovery_code: Option<String>,
+    },
     /// To [`Request::Mount`].
     Mounted {
         /// Where it is mounted.
@@ -783,6 +795,10 @@ pub struct AccountInfo {
     /// The account's plan, on a server that charges for its use (ADR 0083).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<hopdir_proto::coord::Plan>,
+    /// Whether this device is confirmed in the account, and the devices that
+    /// ask to be (ADR 0107).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust: Option<hopdir_proto::coord::TrustState>,
     /// Why that server refuses the account now: its trial or subscription
     /// has ended. The home network still works.
     #[serde(default, skip_serializing_if = "Option::is_none")]

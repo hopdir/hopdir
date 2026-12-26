@@ -9,7 +9,7 @@ use futures_util::{SinkExt as _, StreamExt as _};
 use hopdir_net::{DeviceKey, Node};
 use hopdir_proto::coord::{
     ApiError, ClientEvent, DeviceList, LOGIN_PROOF_PREFIX, LoginPoll, LoginPollResult, LoginStart,
-    LoginStarted, ServerEvent, WELL_KNOWN_PATH, WellKnown,
+    LoginStarted, ServerEvent, TrustPost, TrustView, WELL_KNOWN_PATH, WellKnown,
 };
 use tokio::sync::{mpsc, watch};
 use tokio_websockets::{ClientBuilder, Message};
@@ -25,6 +25,9 @@ pub enum CoordError {
     /// The coordinator answered with an error.
     #[error("the server refused: {0}")]
     Refused(String),
+    /// The coordinator's list changed meanwhile; look at it again.
+    #[error("{0}")]
+    Changed(String),
     /// The versions do not match.
     #[error("{0}")]
     Version(String),
@@ -91,6 +94,7 @@ impl Coordinator {
         } else {
             let status = r.status();
             Err(match r.json::<ApiError>().await {
+                Ok(e) if status == reqwest::StatusCode::CONFLICT => CoordError::Changed(e.error),
                 Ok(e) => CoordError::Refused(e.error),
                 Err(_) => self.unreachable(format!("HTTP {status}")),
             })
@@ -146,12 +150,21 @@ impl Coordinator {
                     .await,
             )
             .await?;
+        // A server that only says it is old would have this device believe
+        // whatever list it is given (ADR 0107).
+        if !started.confirms {
+            return Err(CoordError::Version(format!(
+                "{} is too old for this hopdir; update the server",
+                self.server
+            )));
+        }
         on_code(&started);
         let mut msg = LOGIN_PROOF_PREFIX.to_vec();
         msg.extend_from_slice(started.challenge.as_bytes());
         let poll = LoginPoll {
             poll_token: started.poll_token.clone(),
             signature: hex::encode(key.sign(&msg)),
+            confirms: true,
         };
         let interval = Duration::from_secs(started.interval_s.clamp(1, 30));
         let deadline = tokio::time::Instant::now() + Duration::from_secs(started.expires_in_s + 5);
@@ -221,6 +234,18 @@ impl Coordinator {
                 .await,
         )
         .await
+    }
+
+    /// The account's signed list of devices (ADR 0107).
+    pub async fn trust(&self, token: &str) -> Result<TrustView, CoordError> {
+        let r = self.http.get(format!("{}/v1/trust", self.server));
+        self.json(r.bearer_auth(token).send().await).await
+    }
+
+    /// Changes it, or goes on confirming a device.
+    pub async fn trust_post(&self, token: &str, p: &TrustPost) -> Result<TrustView, CoordError> {
+        let r = self.http.post(format!("{}/v1/trust", self.server));
+        self.json(r.bearer_auth(token).json(p).send().await).await
     }
 
     fn events_url(&self) -> String {
