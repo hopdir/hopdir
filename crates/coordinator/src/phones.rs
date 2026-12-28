@@ -254,6 +254,8 @@ pub async fn computers(
                 node: d.public_key,
                 relay: d.relay_url.or_else(|| relay.clone()),
                 addresses: d.addrs,
+                os: Some(d.os),
+                icon: d.icon,
             })
             .collect(),
     }))

@@ -13,8 +13,9 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use hopdir_proto::coord::{
-    self, ApiError, ClientEvent, DeviceList, LOGIN_PROOF_PREFIX, LoginPoll, LoginPollResult,
-    LoginStart, LoginStarted, OFFLINE_AFTER_S, PING_INTERVAL_S, ServerEvent, WellKnown,
+    self, ApiError, COMPUTER_ICONS, ClientEvent, DeviceList, LOGIN_PROOF_PREFIX, LoginPoll,
+    LoginPollResult, LoginStart, LoginStarted, OFFLINE_AFTER_S, PING_INTERVAL_S, ServerEvent,
+    SetIcon, WellKnown,
 };
 use iroh_base::{PublicKey, Signature};
 use tokio::sync::mpsc;
@@ -451,6 +452,31 @@ pub async fn revoke_device(
 ) -> ApiResult<StatusCode> {
     let d = device_from(&app, &headers).await?;
     revoke(&app, &d.account_id, &id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /v1/devices/icon`: the calling computer's icon (ADR 0112).
+pub async fn set_icon(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(req): Json<SetIcon>,
+) -> ApiResult<StatusCode> {
+    let d = device_from(&app, &headers).await?;
+    if !d.is_computer() {
+        return Err(Fail::new(
+            StatusCode::BAD_REQUEST,
+            "only a computer has an icon",
+        ));
+    }
+    if req
+        .icon
+        .as_deref()
+        .is_some_and(|i| !COMPUTER_ICONS.contains(&i))
+    {
+        return Err(Fail::new(StatusCode::BAD_REQUEST, "no such icon"));
+    }
+    app.store.set_icon(&d.id, req.icon.as_deref()).await?;
+    app.presence.broadcast(&d.account_id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

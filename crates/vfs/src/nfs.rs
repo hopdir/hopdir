@@ -22,6 +22,7 @@
 //!   folder. Its `._name` files mostly stay here too ([`Doubles`]).
 
 use std::{
+    borrow::Cow,
     collections::HashMap,
     io,
     net::{Ipv4Addr, SocketAddr},
@@ -51,7 +52,7 @@ use rand::RngExt as _;
 use crate::{
     Backend, Change, DirItem, Key, NameRules, ROOT, Vfs, VfsError,
     doubles::{Doubles, Kept},
-    mode_of,
+    icon, mode_of,
     tree::real_name,
 };
 
@@ -185,10 +186,40 @@ impl<B: Backend> NfsFs<B> {
         a
     }
 
+    /// The bytes of a hidden file: one of the root's, or of a computer's
+    /// folder.
+    fn hidden_file(&self, ino: u64) -> Option<Cow<'static, [u8]>> {
+        let Some((folder, file)) = FolderFile::of(ino) else {
+            return hidden_root_file(ino);
+        };
+        let icon = self.vfs.icon(&self.vfs.key(folder).ok()?)?;
+        Some(match file {
+            FolderFile::Info => Cow::Owned(root_finder_info()),
+            FolderFile::Icon => Cow::Borrowed(&[]),
+            FolderFile::IconFork => Cow::Borrowed(icon.finder_icon()),
+        })
+    }
+
+    /// The number of the hidden file `name` of a computer's folder, if
+    /// `name` in `dir` is one.
+    async fn folder_file(&self, dir: u64, name: &str) -> Option<u64> {
+        if dir == ROOT {
+            let of = name.strip_prefix("._").filter(|n| !n.is_empty())?;
+            let (key, _) = self.vfs.find(&Key::Root, of, NameRules::MACOS).await.ok()?;
+            return Some(FolderFile::Info.ino(self.vfs.remember(key)));
+        }
+        let file = match name.strip_prefix("._") {
+            None if name == icon::FINDER_ICON => FolderFile::Icon,
+            Some(icon::FINDER_ICON) => FolderFile::IconFork,
+            _ => return None,
+        };
+        matches!(self.vfs.key(dir), Ok(Key::Device(_))).then(|| file.ino(dir))
+    }
+
     /// What `id` stands for.
     fn key(&self, id: &FileHandleU64) -> Result<Key, nfsstat3> {
         let ino = id.as_u64();
-        if hidden_file(ino).is_some() {
+        if self.hidden_file(ino).is_some() {
             return Err(nfsstat3::NFS3ERR_ACCES);
         }
         self.vfs.key(ino).map_err(|_| nfsstat3::NFS3ERR_STALE)
@@ -404,8 +435,11 @@ impl<B: Backend> NfsReadFileSystem for NfsFs<B> {
                 _ => {}
             }
         }
-        if hidden_file(dirid.as_u64()).is_some() {
+        if self.hidden_file(dirid.as_u64()).is_some() {
             return Err(nfsstat3::NFS3ERR_NOTDIR);
+        }
+        if let Some(ino) = self.folder_file(dirid.as_u64(), name).await {
+            return Ok(FileHandleU64::new(ino));
         }
         let dir = self
             .vfs
@@ -421,7 +455,7 @@ impl<B: Backend> NfsReadFileSystem for NfsFs<B> {
 
     async fn getattr(&self, id: &FileHandleU64) -> Result<fattr3, nfsstat3> {
         let ino = id.as_u64();
-        if let Some(bytes) = hidden_file(ino) {
+        if let Some(bytes) = self.hidden_file(ino) {
             let attr = Attr {
                 kind: NodeKind::File,
                 size: bytes.len() as u64,
@@ -453,7 +487,7 @@ impl<B: Backend> NfsReadFileSystem for NfsFs<B> {
         count: u32,
     ) -> Result<(Bytes, bool), nfsstat3> {
         let ino = id.as_u64();
-        if let Some(bytes) = hidden_file(ino) {
+        if let Some(bytes) = self.hidden_file(ino) {
             let start = usize::try_from(offset)
                 .unwrap_or(usize::MAX)
                 .min(bytes.len());
@@ -485,7 +519,7 @@ impl<B: Backend> NfsReadFileSystem for NfsFs<B> {
         dirid: &FileHandleU64,
         cookie: u64,
     ) -> Result<impl ReadDirPlusIterator<FileHandleU64>, nfsstat3> {
-        if hidden_file(dirid.as_u64()).is_some() {
+        if self.hidden_file(dirid.as_u64()).is_some() {
             return Err(nfsstat3::NFS3ERR_NOTDIR);
         }
         let key = self
@@ -952,53 +986,54 @@ const ROOT_INFO_INO: u64 = u64::MAX - 2;
 const ICON_NAME: &str = ".VolumeIcon.icns";
 const ROOT_INFO_NAME: &str = "._.";
 
-/// The root folder's AppleDouble file, laid out as macOS writes one (4096
-/// bytes: Finder info with `kHasCustomIcon`, then an empty resource fork;
-/// macOS ignores a shorter one-entry file).
+/// The root folder's AppleDouble file (4096 bytes, as macOS writes it).
 fn root_finder_info() -> Vec<u8> {
-    const FINDER_INFO_AT: usize = 0x32;
-    const FORK_AT: usize = 0xee2;
-    const SIZE: usize = 0x1000;
-    let mut b = vec![0_u8; SIZE];
-    b[0..4].copy_from_slice(&0x0005_1607_u32.to_be_bytes()); // AppleDouble magic
-    b[4..8].copy_from_slice(&0x0002_0000_u32.to_be_bytes()); // version 2
-    b[8..24].copy_from_slice(b"Mac OS X        ");
-    b[24..26].copy_from_slice(&2_u16.to_be_bytes()); // two entries:
-    let entries: [(u32, usize, usize); 2] = [
-        (9, FINDER_INFO_AT, FORK_AT - FINDER_INFO_AT), // Finder info
-        (2, FORK_AT, SIZE - FORK_AT),                  // resource fork
-    ];
-    for (i, (id, at, len)) in entries.into_iter().enumerate() {
-        let e = 26 + i * 12;
-        b[e..e + 4].copy_from_slice(&id.to_be_bytes());
-        b[e + 4..e + 8].copy_from_slice(&(at as u32).to_be_bytes());
-        b[e + 8..e + 12].copy_from_slice(&(len as u32).to_be_bytes());
-    }
-    // frFlags = kHasCustomIcon (0x0400), 8 bytes into the Finder info.
-    b[FINDER_INFO_AT + 8] = 0x04;
-    // An empty extended-attribute header right after the Finder info (and
-    // 2 bytes of padding), which macOS expects there.
-    let h = FINDER_INFO_AT + 32 + 2;
-    b[h..h + 4].copy_from_slice(b"ATTR");
-    b[h + 8..h + 12].copy_from_slice(&(FORK_AT as u32).to_be_bytes()); // total size
-    b[h + 12..h + 16].copy_from_slice(&((h + 36) as u32).to_be_bytes()); // data start
-    // The empty resource fork macOS writes: a header, the text "This
-    // resource fork intentionally left blank", and an empty map.
-    let fork = &mut b[FORK_AT..];
-    fork[0..16].copy_from_slice(&[0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0x1e]);
-    fork[16..62].copy_from_slice(b"This resource fork intentionally left blank   ");
-    let map = 0x100;
-    fork[map..map + 16].copy_from_slice(&[0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0x1e]);
-    fork[map + 24..map + 30].copy_from_slice(&[0, 0x1c, 0, 0x1e, 0xff, 0xff]);
-    b
+    icon::apple_double(icon::HAS_CUSTOM_ICON, &icon::empty_fork())
 }
 
 /// The bytes of one of the two hidden root files.
-fn hidden_file(ino: u64) -> Option<std::borrow::Cow<'static, [u8]>> {
+fn hidden_root_file(ino: u64) -> Option<Cow<'static, [u8]>> {
     match ino {
-        ICON_INO => Some(std::borrow::Cow::Borrowed(VOLUME_ICON)),
-        ROOT_INFO_INO => Some(std::borrow::Cow::Owned(root_finder_info())),
+        ICON_INO => Some(Cow::Borrowed(VOLUME_ICON)),
+        ROOT_INFO_INO => Some(Cow::Owned(root_finder_info())),
         _ => None,
+    }
+}
+
+/// The files that give a computer's folder its icon in Finder (ADR 0112),
+/// asked for by name and never listed, like the root's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FolderFile {
+    /// `._name` next to the folder: its Finder info, with the "has a custom
+    /// icon" flag.
+    Info = 0,
+    /// `Icon\r` in it: empty.
+    Icon = 1,
+    /// `._Icon\r` in it: the resource fork with the icon.
+    IconFork = 2,
+}
+
+/// Marks the numbers of [`FolderFile`]s; the folder's own is in the bits
+/// between.
+const FOLDER_FILE: u64 = 1 << 62;
+
+impl FolderFile {
+    fn ino(self, folder: u64) -> u64 {
+        FOLDER_FILE | (folder << 2) | self as u64
+    }
+
+    /// The folder and the file `ino` stands for.
+    fn of(ino: u64) -> Option<(u64, Self)> {
+        if ino >> 62 != 1 {
+            return None;
+        }
+        let file = match ino & 3 {
+            0 => Self::Info,
+            1 => Self::Icon,
+            2 => Self::IconFork,
+            _ => return None,
+        };
+        Some(((ino & !FOLDER_FILE) >> 2, file))
     }
 }
 
@@ -1280,6 +1315,29 @@ mod tests {
             assert_eq!(list(&mut c, &root).await, ["laptop", "nas"]);
             let laptop = lookup(&mut c, &root, "laptop").await.unwrap();
             let docs = lookup(&mut c, &laptop, "Docs").await.unwrap();
+
+            // The files that give a computer's folder its icon: found by
+            // name, not listed, and nowhere else.
+            let info = lookup(&mut c, &root, "._laptop").await.unwrap();
+            assert_eq!(read_all(&mut c, &info).await, root_finder_info());
+            let icon = lookup(&mut c, &laptop, "Icon\r").await.unwrap();
+            assert_eq!(read_all(&mut c, &icon).await, b"");
+            let fork = lookup(&mut c, &laptop, "._Icon\r").await.unwrap();
+            let size = c
+                .getattr(&GETATTR3args { object: fork })
+                .await
+                .unwrap()
+                .unwrap()
+                .obj_attributes
+                .size;
+            assert_eq!(size, crate::Icon::Penguin.finder_icon().len() as u64);
+            assert_eq!(list(&mut c, &laptop).await, ["Docs"]);
+            for (dir, n) in [(&root, "._gone"), (&docs, "Icon\r"), (&docs, "._Icon\r")] {
+                assert_eq!(
+                    lookup(&mut c, dir, n).await,
+                    Err(nfs3::nfsstat3::NFS3ERR_NOENT)
+                );
+            }
             let mut top = list(&mut c, &docs).await;
             top.sort();
             assert_eq!(top, ["a.txt", "caf\u{e9}.txt", "many", "sub"]);

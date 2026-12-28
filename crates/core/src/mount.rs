@@ -174,6 +174,11 @@ impl hopdir_vfs::Backend for Backend {
         .boxed()
     }
 
+    fn icon(&self, device: &str) -> hopdir_vfs::Icon {
+        let look = self.inst.look_of(device);
+        hopdir_vfs::Icon::of(look.icon.as_deref(), look.os.as_deref())
+    }
+
     fn writable(&self, device: &str) -> bool {
         self.inst.writable(device)
     }

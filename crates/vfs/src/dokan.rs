@@ -80,8 +80,8 @@ struct Entry {
     /// The file is opened on its device at the first read only: Explorer
     /// opens files just to show their details.
     fh: Mutex<Option<u64>>,
-    /// Its content, for the one file the mount makes up itself
-    /// ([`win::DRIVE_INI`]).
+    /// Its content, for a file the mount makes up itself
+    /// ([`win::made_up`]).
     made_up: Option<&'static [u8]>,
 }
 
@@ -218,15 +218,19 @@ impl<'c, 'h: 'c, B: Backend> FileSystemHandler<'c, 'h> for Handler<B> {
         _info: &mut OperationInfo<'c, 'h, Self>,
     ) -> OperationResult<CreateFileInfo<Entry>> {
         let (key, there, name, parent) = self.slot(file_name)?;
+        let icon = self.vfs.icon(&key.parent());
         let req = CreateRequest {
             access: desired_access,
             disposition: create_disposition,
             options: create_options,
         };
-        if there.is_none() && win::opens_drive_ini(&parent, &name, req) {
+        if there.is_none()
+            && win::only_reads(req)
+            && let Some(content) = win::made_up(&parent, icon, &name)
+        {
             let attr = Attr {
                 kind: NodeKind::File,
-                size: win::DRIVE_INI.len() as u64,
+                size: content.len() as u64,
                 mode: 0o444,
                 file_id: 0,
                 ..parent
@@ -239,7 +243,7 @@ impl<'c, 'h: 'c, B: Backend> FileSystemHandler<'c, 'h> for Handler<B> {
                     wrote: AtomicBool::new(false),
                     name,
                     fh: Mutex::new(None),
-                    made_up: Some(win::DRIVE_INI),
+                    made_up: Some(content),
                 },
                 is_dir: false,
                 new_file_created: false,
@@ -673,26 +677,35 @@ pub fn mount<B: Backend>(vfs: Arc<Vfs<B>>, point: &Path, rt: Handle) -> io::Resu
     };
     let base = point.to_owned();
     let presence = rt.spawn(async move {
-        let mut known: std::collections::BTreeSet<String> =
-            vfs.backend().online_devices().into_iter().collect();
+        let shown = || -> std::collections::BTreeMap<String, crate::Icon> {
+            let b = vfs.backend();
+            let icon = |d: String| {
+                let i = b.icon(&d);
+                (d, i)
+            };
+            b.online_devices().into_iter().map(icon).collect()
+        };
+        let mut known = shown();
         let mut tick = tokio::time::interval(PRESENCE_EVERY);
         loop {
             tick.tick().await;
-            let now: std::collections::BTreeSet<String> =
-                vfs.backend().online_devices().into_iter().collect();
-            for name in known.symmetric_difference(&now) {
-                let shown = crate::names::to_windows(name);
-                let Ok(path) = U16CString::from_os_str(base.join(shown.as_ref()).as_os_str())
+            let now = shown();
+            let gone = known.keys().filter(|d| !now.contains_key(*d));
+            let new = now.iter().filter(|(d, i)| known.get(*d) != Some(i));
+            for name in gone.chain(new.map(|(d, _)| d)) {
+                let folder = crate::names::to_windows(name);
+                let Ok(path) = U16CString::from_os_str(base.join(folder.as_ref()).as_os_str())
                 else {
                     continue;
                 };
-                let came = now.contains(name);
+                let (was, is) = (known.contains_key(name), now.contains_key(name));
                 // Tells Explorer windows to refresh the top level.
                 let _ = tokio::task::spawn_blocking(move || {
-                    if came {
-                        dokan::notify_create(instance, &path, true)
-                    } else {
-                        dokan::notify_delete(instance, &path, true)
+                    match (was, is) {
+                        // Another icon (ADR 0112).
+                        (true, true) => dokan::notify_update(instance, &path),
+                        (_, true) => dokan::notify_create(instance, &path, true),
+                        (_, false) => dokan::notify_delete(instance, &path, true),
                     }
                 })
                 .await;

@@ -13,7 +13,7 @@
 //!   once by a presence watcher.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     io,
     path::{Path, PathBuf},
@@ -33,8 +33,9 @@ use hopdir_proto::fs::{Attr, NodeKind};
 use tokio::runtime::Handle;
 
 use crate::{
-    CLAIMED_SPACE,
+    CLAIMED_SPACE, Icon,
     backend::{Backend, VfsError, VfsResult},
+    icon::LinuxFile,
     tree::{Change, DirItem, Key, ROOT, TTL, Vfs, mode_of},
 };
 
@@ -84,6 +85,24 @@ fn unix_ns(t: SystemTime) -> i64 {
     crate::win::unix_ns(t)
 }
 
+/// Marks the numbers (and handles) of the hidden files in a computer's
+/// folder (ADR 0112); the folder's own number is in the bits between.
+const FOLDER_FILE: u64 = 1 << 62;
+
+fn folder_file_ino(folder: u64, file: LinuxFile) -> u64 {
+    FOLDER_FILE | (folder << 1) | file as u64
+}
+
+/// The folder and the file `ino` stands for, if it is one of those.
+fn folder_file_of(ino: u64) -> Option<(u64, LinuxFile)> {
+    let file = if ino & 1 == LinuxFile::Directory as u64 {
+        LinuxFile::Directory
+    } else {
+        LinuxFile::Icon
+    };
+    (ino >> 62 == 1).then_some(((ino & !FOLDER_FILE) >> 1, file))
+}
+
 struct Adapter<B: Backend> {
     vfs: Arc<Vfs<B>>,
     rt: Handle,
@@ -112,6 +131,30 @@ impl<B: Backend> Adapter<B> {
             blksize: BLKSIZE,
             flags: 0,
         }
+    }
+
+    /// The number of the hidden file `name` in the folder of a computer.
+    fn folder_file(&self, parent: u64, name: &str) -> Option<u64> {
+        let icon = self.vfs.icon(&self.vfs.key(parent).ok()?)?;
+        Some(folder_file_ino(parent, icon.linux_file(name)?))
+    }
+
+    /// The content of the hidden file `ino`.
+    fn folder_file_content(&self, ino: u64) -> Option<&'static [u8]> {
+        let (folder, file) = folder_file_of(ino)?;
+        let icon = self.vfs.icon(&self.vfs.key(folder).ok()?)?;
+        Some(icon.linux_content(file))
+    }
+
+    /// The attributes of the hidden file `ino`.
+    fn folder_file_attr(&self, ino: u64) -> Option<FileAttr> {
+        let a = Attr {
+            kind: NodeKind::File,
+            size: self.folder_file_content(ino)?.len() as u64,
+            mode: 0o444,
+            ..self.vfs.folder_attr()
+        };
+        Some(self.attr(ino, &a))
     }
 
     fn spawn(&self, f: impl Future<Output = ()> + Send + 'static) {
@@ -221,6 +264,13 @@ impl<B: Backend> Filesystem for Adapter<B> {
             reply.error(Errno::ENOENT);
             return;
         };
+        if let Some(a) = self
+            .folder_file(parent.0, &name)
+            .and_then(|ino| self.folder_file_attr(ino))
+        {
+            reply.entry(&TTL, &a, Generation(0));
+            return;
+        }
         let me = self.handle();
         self.spawn(async move {
             match me.vfs.lookup(parent.0, &name).await {
@@ -235,6 +285,10 @@ impl<B: Backend> Filesystem for Adapter<B> {
     }
 
     fn getattr(&self, _req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
+        if let Some(a) = self.folder_file_attr(ino.0) {
+            reply.attr(&TTL, &a);
+            return;
+        }
         let me = self.handle();
         self.spawn(async move {
             match me.vfs.getattr(ino.0).await {
@@ -255,6 +309,10 @@ impl<B: Backend> Filesystem for Adapter<B> {
         let writes = flags.acc_mode() != OpenAccMode::O_RDONLY || flags.0 & libc::O_TRUNC != 0;
         if writes && !self.vfs.key(ino.0).is_ok_and(|k| self.vfs.writable(&k)) {
             reply.error(Errno::EROFS);
+            return;
+        }
+        if self.folder_file_content(ino.0).is_some() {
+            reply.opened(FileHandle(ino.0), FopenFlags::empty());
             return;
         }
         let vfs = Arc::clone(&self.vfs);
@@ -284,6 +342,13 @@ impl<B: Backend> Filesystem for Adapter<B> {
         _lock_owner: Option<fuser::LockOwner>,
         reply: ReplyData,
     ) {
+        if folder_file_of(fh.0).is_some() {
+            let all = self.folder_file_content(fh.0).unwrap_or_default();
+            let start = usize::try_from(offset).unwrap_or(usize::MAX).min(all.len());
+            let end = start.saturating_add(size as usize).min(all.len());
+            reply.data(&all[start..end]);
+            return;
+        }
         let vfs = Arc::clone(&self.vfs);
         self.spawn(async move {
             match vfs.read(fh.0, offset, size).await {
@@ -748,8 +813,10 @@ pub fn mount<B: Backend>(vfs: Arc<Vfs<B>>, path: &Path, rt: Handle) -> io::Resul
     config.n_threads = Some(2);
     let session = fuser::spawn_mount(adapter, path, &config)?;
     let notifier = session.notifier();
+    let base = path.to_owned();
     let presence = rt.spawn(async move {
         let mut known: BTreeSet<String> = vfs.backend().online_devices().into_iter().collect();
+        let mut icons: BTreeMap<String, Icon> = BTreeMap::new();
         let mut tick = tokio::time::interval(PRESENCE_EVERY);
         loop {
             tick.tick().await;
@@ -766,6 +833,17 @@ pub fn mount<B: Backend>(vfs: Arc<Vfs<B>>, path: &Path, rt: Handle) -> io::Resul
                 })
                 .await;
             }
+            for name in &now {
+                let icon = vfs.backend().icon(name);
+                if icons.insert(name.clone(), icon) != Some(icon) {
+                    let folder = base.join(name);
+                    // Not waited for: it asks this mount, and the desktop's
+                    // own service, which may be slow or missing.
+                    drop(tokio::task::spawn_blocking(move || {
+                        set_gnome_icon(&folder, icon);
+                    }));
+                }
+            }
             known = now;
         }
     });
@@ -774,6 +852,38 @@ pub fn mount<B: Backend>(vfs: Arc<Vfs<B>>, path: &Path, rt: Handle) -> io::Resul
         path: path.to_owned(),
         presence,
     })
+}
+
+/// Gives the folder of a computer its icon in GNOME's Files and the file
+/// managers like it (Nemo, Caja, Thunar). They read no file in the folder
+/// for it: the icon is a note of the user's own, set with `gio`. Without
+/// `gio`, or without a desktop, nothing happens.
+fn set_gnome_icon(folder: &Path, icon: Icon) {
+    let file = folder.join(icon.linux_name(LinuxFile::Icon));
+    let done = std::process::Command::new("gio")
+        .args(["set", "-t", "string"])
+        .arg(folder)
+        .arg("metadata::custom-icon")
+        .arg(file_uri(&file))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    tracing::debug!(folder = %folder.display(), ?done, "icon for the file manager");
+}
+
+/// `path` as a `file://` address.
+fn file_uri(path: &Path) -> String {
+    use std::{fmt::Write as _, os::unix::ffi::OsStrExt as _};
+    let mut s = String::from("file://");
+    for &b in path.as_os_str().as_bytes() {
+        if b.is_ascii_alphanumeric() || b"/-._~".contains(&b) {
+            s.push(char::from(b));
+        } else {
+            let _ = write!(s, "%{b:02X}");
+        }
+    }
+    s
 }
 
 impl FuseMount {

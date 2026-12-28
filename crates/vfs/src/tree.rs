@@ -33,6 +33,7 @@ use hopdir_proto::{
 
 use crate::{
     backend::{Backend, VfsError, VfsResult},
+    icon::Icon,
     names::{NameRules, fold, from_windows, nfc, shown_names},
 };
 
@@ -676,6 +677,15 @@ impl<B: Backend> Vfs<B> {
         self.changes.load(Ordering::Acquire)
     }
 
+    /// The icon of the computer whose folder `key` is; `None`
+    /// for anything else.
+    pub fn icon(&self, key: &Key) -> Option<Icon> {
+        match key {
+            Key::Device(d) => Some(self.backend.icon(d)),
+            Key::Root | Key::Node { .. } => None,
+        }
+    }
+
     /// Whether entries can be changed at `key`: something in a share of a
     /// device that allows it. For a folder: whether things can be made in it.
     pub fn writable(&self, key: &Key) -> bool {
@@ -1080,6 +1090,9 @@ pub(crate) mod tests {
         }
         fn close(&self, _file: Arc<FakeFile>) -> BoxFuture<'static, ()> {
             async {}.boxed()
+        }
+        fn icon(&self, _device: &str) -> crate::Icon {
+            crate::Icon::Penguin
         }
         fn writable(&self, device: &str) -> bool {
             !lock(&self.read_only).iter().any(|d| d == device)

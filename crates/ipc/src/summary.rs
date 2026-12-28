@@ -87,6 +87,8 @@ mod tests {
             last_error: (!online).then(|| "timed out".into()),
             source: "manual".into(),
             writable: true,
+            os: None,
+            icon: None,
         }
     }
 
@@ -96,6 +98,8 @@ mod tests {
             version: "hopdir 0".into(),
             id: "00".into(),
             name: "this".into(),
+            os: None,
+            icon: None,
             pid: 1,
             uptime_s: 0,
             shares: 0,

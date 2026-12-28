@@ -85,6 +85,8 @@ pub struct Device {
     /// It has signed in and waits to be confirmed from another device
     /// (ADR 0107).
     pub waiting: bool,
+    /// The icon its user chose (ADR 0112).
+    pub icon: Option<String>,
 }
 
 impl Device {
@@ -191,7 +193,7 @@ impl TrustRow {
 
 macro_rules! device_columns {
     () => {
-        "id, account_id, name, os, public_key, last_seen_at, revoked_at, kind, waiting"
+        "id, account_id, name, os, public_key, last_seen_at, revoked_at, kind, waiting, icon"
     };
 }
 
@@ -581,6 +583,7 @@ impl Store {
             revoked_at: None,
             kind: kind.to_owned(),
             waiting: false,
+            icon: None,
         })
     }
 
@@ -649,6 +652,13 @@ impl Store {
             "SELECT id, os, push_token FROM devices WHERE account_id = $1 \
              AND revoked_at IS NULL AND NOT waiting AND push_token IS NOT NULL")
             .bind(account_id).fetch_all(p).await?))
+    }
+
+    /// How a computer is shown; `None` for the icon of its system.
+    pub async fn set_icon(&self, id: &str, icon: Option<&str>) -> Result<()> {
+        on_pool!(self, p => sqlx::query("UPDATE devices SET icon = $1 WHERE id = $2")
+            .bind(icon).bind(id).execute(p).await?.rows_affected());
+        Ok(())
     }
 
     /// Records contact with a device.
@@ -796,7 +806,7 @@ impl Store {
 
     /// The live device a token belongs to.
     pub async fn device_for_token(&self, token_hash: &str, now: i64) -> Result<Option<Device>> {
-        let q = "SELECT d.id, d.account_id, d.name, d.os, d.public_key, d.last_seen_at, d.revoked_at, d.kind, d.waiting \
+        let q = "SELECT d.id, d.account_id, d.name, d.os, d.public_key, d.last_seen_at, d.revoked_at, d.kind, d.waiting, d.icon \
                  FROM device_tokens t JOIN devices d ON d.id = t.device_id \
                  WHERE t.token_hash = $1 AND d.revoked_at IS NULL \
                  AND (t.expires_at IS NULL OR t.expires_at > $2)";

@@ -587,6 +587,46 @@ async fn only_confirmed_devices_get_in() {
     coord.shutdown().await;
 }
 
+/// The older device says yes first, so the new one is approved by its own
+/// yes, with nothing left to send: that is on its disk as well.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_approval_outlives_a_restart() {
+    let dirs = tempfile::tempdir().unwrap();
+    let coord = coordinator(dirs.path()).await;
+    let (desk, dc) = start(Home::at(dirs.path().join("desk"))).await;
+    let (lap, lc) = start(Home::at(dirs.path().join("lap"))).await;
+    login(&coord, &dc, "desk").await;
+    login(&coord, &lc, "lap").await;
+    let (w, _) = until("the new device", LIMIT, async || {
+        trust_state(&dc).await.waiting.pop()
+    })
+    .await;
+    let device = w.id;
+    let approve = TrustAct::Approve {
+        device: device.clone(),
+    };
+    act(&dc, approve).await;
+    until("a code at desk", LIMIT, async || {
+        trust_state(&dc).await.waiting.pop()?.code
+    })
+    .await;
+    until("a code at lap", LIMIT, async || trust_state(&lc).await.code).await;
+    act(&dc, TrustAct::Answer { device, same: true }).await;
+    // The list with the new device in it reaches lap before its own yes.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    act(&lc, TrustAct::Joined { same: true }).await;
+    stands(&lc, TrustStand::In).await;
+
+    lc.call(Request::Stop).await.unwrap();
+    let home = lap.home.clone();
+    lap.task.await.unwrap().unwrap();
+    drop(lap.daemon);
+    let (lap, lc) = start(home).await;
+    stands(&lc, TrustStand::In).await;
+    drop((desk, lap));
+    coord.shutdown().await;
+}
+
 /// Devices that were in the account before ADR 0107 stay, without a code.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn devices_from_before_stay_in_the_account() {

@@ -161,6 +161,14 @@ pub enum Request {
         /// The new name; cleaned before it is saved.
         name: String,
     },
+    /// Sets the icon the account's other devices show for this one
+    /// (ADR 0112).
+    SetIcon {
+        /// One of `hopdir_proto::coord::COMPUTER_ICONS`; none for the one of
+        /// its system.
+        #[serde(default)]
+        icon: Option<String>,
+    },
     /// Keeps the computer awake while the daemon runs (default off).
     SetKeepAwake {
         /// On or off.
@@ -683,6 +691,13 @@ pub struct Status {
     /// The name other devices show for this one (ADR 0041).
     #[serde(default)]
     pub name: String,
+    /// This computer's operating system (`windows`, `macos`, `linux`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<String>,
+    /// The icon the user chose (`hopdir_proto::coord::COMPUTER_ICONS`);
+    /// none for the one of its system (ADR 0112).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
     /// Daemon process id.
     pub pid: u32,
     /// Seconds since the daemon started.
@@ -832,6 +847,13 @@ pub struct DeviceInfo {
     /// It lets this device change files on it, as far as is known.
     #[serde(default)]
     pub writable: bool,
+    /// Its operating system (`windows`, `macos`, `linux`), if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<String>,
+    /// The icon its user chose (`hopdir_proto::coord::COMPUTER_ICONS`);
+    /// none for the one of its system (ADR 0112).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
 }
 
 fn manual() -> String {

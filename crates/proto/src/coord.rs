@@ -127,6 +127,10 @@ pub struct AccountDevice {
     pub name: String,
     /// Operating system.
     pub os: String,
+    /// The icon its user chose, one of [`COMPUTER_ICONS`]; none for the one
+    /// of its system (ADR 0112).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
     /// Public key (iroh identity).
     pub public_key: String,
     /// Connected to the coordinator now.
@@ -143,6 +147,18 @@ pub struct AccountDevice {
     /// What it is (absent: a device).
     #[serde(default, skip_serializing_if = "DeviceKind::is_device")]
     pub kind: DeviceKind,
+}
+
+/// The icons a computer can have (ADR 0112): a monitor, a laptop, a small
+/// box, a server rack and a penguin.
+pub const COMPUTER_ICONS: [&str; 5] = ["pc", "laptop", "mini", "server", "penguin"];
+
+/// `POST /v1/devices/icon`: how the calling computer is shown.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetIcon {
+    /// One of [`COMPUTER_ICONS`]; none for the one of its system.
+    #[serde(default)]
+    pub icon: Option<String>,
 }
 
 /// A phone or a TV of the account. It connects to the computers with a key

@@ -210,6 +210,7 @@ impl App {
             .route("/v1/login/start", post(api::login_start))
             .route("/v1/login/poll", post(api::login_poll))
             .route("/v1/devices", get(api::devices))
+            .route("/v1/devices/icon", post(api::set_icon))
             .route("/v1/devices/{id}/revoke", post(api::revoke_device))
             .route("/v1/trust", get(trust::view).post(trust::post))
             .route("/v1/logout", post(api::logout))

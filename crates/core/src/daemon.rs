@@ -63,6 +63,7 @@ impl Role {
                 | Request::Unshare { .. }
                 | Request::Mount { .. }
                 | Request::Unmount
+                | Request::SetIcon { .. }
                 | Request::SetKeepAwake { .. }
                 | Request::SetStats { .. }
                 | Request::PairStart
@@ -457,6 +458,24 @@ impl Daemon {
         Ok(Response::Done)
     }
 
+    /// The server keeps the choice and tells the account's devices, this one
+    /// included.
+    async fn set_icon(&self, icon: Option<String>) -> Result<Response, String> {
+        if let Some(i) = &icon
+            && !hopdir_proto::coord::COMPUTER_ICONS.contains(&i.as_str())
+        {
+            return Err(format!("there is no icon {i:?}"));
+        }
+        let Some(account) = lock(&self.cloud).account.clone() else {
+            return Err("sign in first: your account tells your other devices the icon".into());
+        };
+        coord::Coordinator::new(&account.server)
+            .set_icon(&account.token, icon)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(Response::Done)
+    }
+
     /// Saves the names that manually paired devices gave themselves in
     /// `devices.toml`, so paths keep working while they are offline.
     async fn save_learned_names(&self) {
@@ -649,12 +668,15 @@ impl Daemon {
         }
         let write = self.phone_access(phone) == Access::Full;
         let me = self.inst.self_name().unwrap_or_default();
+        let look = self.inst.look_of(&me);
         let mut devices = vec![hopdir_ipc::app::Device {
             name: me.clone(),
             // Seen on the phone: the computer it is paired with.
             path: "paired with this phone".into(),
             rtt_ms: None,
             writable: write,
+            os: look.os,
+            icon: look.icon,
         }];
         // A phone of the account reaches the others itself.
         if matches!(phone, PhoneClient::Paired { .. }) {
@@ -667,6 +689,8 @@ impl Daemon {
                         path: d.path,
                         rtt_ms: d.rtt_ms,
                         writable: write && d.writable,
+                        os: d.os,
+                        icon: d.icon,
                     }),
             );
         }
@@ -1100,11 +1124,17 @@ impl Daemon {
             .filter_map(|p| Some((p.public_key.parse().ok()?, p.name.clone())))
             .collect();
         let mut seen = Vec::new();
+        let mut looks = std::collections::HashMap::new();
         for d in &list.devices {
             let Ok(key) = d.public_key.parse::<PublicKey>() else {
                 continue;
             };
+            let look = crate::instance::Look {
+                os: Some(d.os.clone()),
+                icon: d.icon.clone(),
+            };
             if key == me {
+                looks.insert(key, look);
                 continue;
             }
             // An older server's way to read files for a phone: not let in
@@ -1116,6 +1146,7 @@ impl Daemon {
                 tracing::info!(device = %d.name, "not approved in this account; left out");
                 continue;
             }
+            looks.insert(key, look);
             if !saved {
                 seen.push((key, d.online, d.last_seen));
             }
@@ -1135,6 +1166,7 @@ impl Daemon {
             }
             devices.push(dev);
         }
+        self.inst.set_looks(looks);
         {
             let mut cloud = lock(&self.cloud);
             cloud.keys = devices.iter().map(|d| d.key).collect();
@@ -1272,6 +1304,7 @@ impl Daemon {
             cloud.plan = None;
             cloud.ended = None;
         }
+        self.inst.set_looks(std::collections::HashMap::new());
         self.trust_forget();
         self.refresh_self_name();
         self.cloud_connected.store(false, Ordering::Relaxed);
@@ -1399,6 +1432,8 @@ impl Daemon {
                 let source = if account { "account" } else { "manual" };
                 let mut info = device_info(&s, book.by_key(&s.key), source);
                 info.writable = info.online && self.inst.writable(&info.name);
+                let look = self.inst.look_of(&info.name);
+                (info.os, info.icon) = (look.os, look.icon);
                 // The server knows it is not connected: say since when,
                 // rather than how the last attempt to reach it failed.
                 if account
@@ -1545,6 +1580,9 @@ impl Daemon {
     }
 
     fn status(&self) -> Status {
+        let look = self
+            .inst
+            .look_of(&self.inst.self_name().unwrap_or_default());
         Status {
             version: format!("hopdir {}", env!("CARGO_PKG_VERSION")),
             id: self.inst.id().to_string(),
@@ -1552,6 +1590,8 @@ impl Daemon {
                 .inst
                 .self_name()
                 .unwrap_or_else(|| self.computer_name()),
+            os: Some(crate::coord::os_name().to_owned()),
+            icon: look.icon,
             pid: std::process::id(),
             uptime_s: self.started.elapsed().as_secs(),
             shares: self.inst.server().map_or(0, |s| s.shares().len()),
@@ -1729,6 +1769,8 @@ fn device_info(s: &DeviceState, d: Option<&Device>, source: &str) -> DeviceInfo 
         last_error: s.last_error.clone(),
         source: source.to_owned(),
         writable: false,
+        os: None,
+        icon: None,
     }
 }
 
@@ -2016,6 +2058,7 @@ impl Daemon {
                 .await
                 .map(|devices| Response::Access { devices }),
             Request::SetName { name } => self.set_name(&name).await,
+            Request::SetIcon { icon } => self.set_icon(icon).await,
             Request::SetKeepAwake { on } => {
                 let _edit = self.edit("changing keep-awake").await?;
                 let saved = Settings::load(&self.home).and_then(|mut s| {

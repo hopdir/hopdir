@@ -9,7 +9,7 @@ use futures_util::{SinkExt as _, StreamExt as _};
 use hopdir_net::{DeviceKey, Node};
 use hopdir_proto::coord::{
     ApiError, ClientEvent, DeviceList, LOGIN_PROOF_PREFIX, LoginPoll, LoginPollResult, LoginStart,
-    LoginStarted, ServerEvent, TrustPost, TrustView, WELL_KNOWN_PATH, WellKnown,
+    LoginStarted, ServerEvent, SetIcon, TrustPost, TrustView, WELL_KNOWN_PATH, WellKnown,
 };
 use tokio::sync::{mpsc, watch};
 use tokio_websockets::{ClientBuilder, Message};
@@ -246,6 +246,25 @@ impl Coordinator {
     pub async fn trust_post(&self, token: &str, p: &TrustPost) -> Result<TrustView, CoordError> {
         let r = self.http.post(format!("{}/v1/trust", self.server));
         self.json(r.bearer_auth(token).json(p).send().await).await
+    }
+
+    /// Sets the icon the account's devices show for this one (ADR 0112).
+    pub async fn set_icon(&self, token: &str, icon: Option<String>) -> Result<(), CoordError> {
+        let r = self
+            .http
+            .post(format!("{}/v1/devices/icon", self.server))
+            .bearer_auth(token)
+            .json(&SetIcon { icon })
+            .send()
+            .await
+            .map_err(|e| self.unreachable(e))?;
+        if r.status().is_success() {
+            Ok(())
+        } else if r.status() == reqwest::StatusCode::NOT_FOUND {
+            Err(self.unreachable("the server has to be updated first"))
+        } else {
+            Err(self.unreachable(format!("HTTP {}", r.status())))
+        }
     }
 
     fn events_url(&self) -> String {

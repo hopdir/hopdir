@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hopdir_proto::fs::{Attr, NodeKind};
 
-use crate::VfsError;
+use crate::{Icon, VfsError};
 
 /// NTSTATUS values used by the mount (from `ntstatus.h`).
 pub mod status {
@@ -222,13 +222,23 @@ pub const DESKTOP_INI: &str = "desktop.ini";
 pub const DRIVE_INI: &[u8] =
     b"[.ShellClassInfo]\r\nIconResource=%SystemRoot%\\System32\\imageres.dll,-32\r\n";
 
-/// Whether opening `name` in the folder `parent`, where there is nothing
-/// of that name, gives [`DRIVE_INI`]. Only to read: writing makes a real
-/// file.
-pub fn opens_drive_ini(parent: &Attr, name: &str, req: CreateRequest) -> bool {
-    parent.is_drive()
-        && name.eq_ignore_ascii_case(DESKTOP_INI)
-        && req.disposition == disposition::OPEN
+/// The content of `name` in the folder `parent`, where there is nothing of
+/// that name, if the mount answers for it: [`DRIVE_INI`] in a shared drive,
+/// and the icon of a computer (`icon`) in its folder.
+pub fn made_up(parent: &Attr, icon: Option<Icon>, name: &str) -> Option<&'static [u8]> {
+    if let Some(i) = icon {
+        i.explorer_file(name)
+    } else if parent.is_drive() && name.eq_ignore_ascii_case(DESKTOP_INI) {
+        Some(DRIVE_INI)
+    } else {
+        None
+    }
+}
+
+/// Whether `req` can open a made-up file. Only to read: writing makes a
+/// real file, where one can be made.
+pub fn only_reads(req: CreateRequest) -> bool {
+    req.disposition == disposition::OPEN
         && req.access & WRITE_ACCESS == 0
         && req.options & (options::DELETE_ON_CLOSE | options::DIRECTORY_FILE) == 0
 }
@@ -387,22 +397,15 @@ mod tests {
             options: 0,
         };
         let read = req(1, disposition::OPEN);
-        assert!(!opens_drive_ini(&dir, "desktop.ini", read));
+        assert_eq!(made_up(&dir, None, "desktop.ini"), None);
         assert_eq!(file_attributes("E", &dir, true), attributes::DIRECTORY);
 
         dir.mode |= hopdir_proto::fs::MODE_DRIVE;
-        assert!(opens_drive_ini(&dir, "Desktop.ini", read));
-        assert!(!opens_drive_ini(&dir, "a.txt", read));
-        assert!(!opens_drive_ini(
-            &dir,
-            "desktop.ini",
-            req(2, disposition::OPEN)
-        ));
-        assert!(!opens_drive_ini(
-            &dir,
-            "desktop.ini",
-            req(1, disposition::OPEN_IF)
-        ));
+        assert_eq!(made_up(&dir, None, "Desktop.ini"), Some(DRIVE_INI));
+        assert_eq!(made_up(&dir, None, "a.txt"), None);
+        assert!(only_reads(read));
+        assert!(!only_reads(req(2, disposition::OPEN)));
+        assert!(!only_reads(req(1, disposition::OPEN_IF)));
         assert_eq!(
             file_attributes("E", &dir, true),
             attributes::DIRECTORY | attributes::READONLY

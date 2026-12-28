@@ -318,6 +318,23 @@ async fn run(db: &str) {
     assert_eq!(d.addrs, ["10.0.0.8:7000"]);
     assert_eq!(d.public_key, desktop.key.public().to_string());
 
+    // The desktop chooses an icon, and the laptop hears of it (ADR 0112).
+    let icon = |icon: serde_json::Value| {
+        http.post(format!("{}/v1/devices/icon", base(&c)))
+            .bearer_auth(&desktop.token)
+            .json(&serde_json::json!({ "icon": icon }))
+            .send()
+    };
+    assert_eq!(icon("robot".into()).await.unwrap().status(), 400);
+    assert_eq!(icon("server".into()).await.unwrap().status(), 204);
+    let shown = |l: &DeviceList| {
+        let d = l.devices.iter().find(|d| d.id == desktop.id);
+        d.and_then(|d| d.icon.clone())
+    };
+    until(&mut lw, |l| shown(l).as_deref() == Some("server")).await;
+    assert_eq!(icon(serde_json::Value::Null).await.unwrap().status(), 204);
+    until(&mut lw, |l| shown(l).is_none()).await;
+
     // The desktop stops answering (no pongs, socket left open): it is
     // offline for the laptop within 10 s.
     let silent = Instant::now();

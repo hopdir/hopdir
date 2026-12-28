@@ -12,6 +12,8 @@ use hopdir_proto::{
     write::SetAttr,
 };
 
+use crate::Icon;
+
 /// Why an operation failed, independent of the OS. Each adapter maps it to
 /// its platform's error (`errno`, `NTSTATUS`, `nfsstat3`).
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -91,6 +93,10 @@ pub trait Backend: Send + Sync + 'static {
 
     /// The file is closed: no more reads will come.
     fn close(&self, file: Arc<Self::File>) -> BoxFuture<'static, ()>;
+
+    /// The icon of `device`, for its folder. Must be
+    /// cheap: no network traffic.
+    fn icon(&self, device: &str) -> Icon;
 
     /// Whether `device` lets this one change files. Must be cheap: it
     /// decides the permission bits of every entry shown.

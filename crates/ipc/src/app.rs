@@ -222,6 +222,13 @@ pub struct Device {
     /// It lets this phone change files.
     #[serde(default)]
     pub writable: bool,
+    /// Its operating system (`windows`, `macos`, `linux`), if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<String>,
+    /// The icon its user chose (`hopdir_proto::coord::COMPUTER_ICONS`);
+    /// none for the one of its system (ADR 0112).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
 }
 
 /// Most bytes in one piece of an upload.
@@ -299,6 +306,13 @@ pub struct Computer {
     /// Its known addresses, with ports.
     #[serde(default)]
     pub addresses: Vec<String>,
+    /// Its operating system (`windows`, `macos`, `linux`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<String>,
+    /// The icon its user chose (`hopdir_proto::coord::COMPUTER_ICONS`);
+    /// none for the one of its system (ADR 0112).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
 }
 
 /// A folder's entries.

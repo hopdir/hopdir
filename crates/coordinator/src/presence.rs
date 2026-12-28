@@ -218,6 +218,7 @@ impl Presence {
                         id: d.id,
                         name: d.name,
                         os: d.os,
+                        icon: d.icon,
                         public_key: d.public_key,
                         kind: DeviceKind::Device,
                     }

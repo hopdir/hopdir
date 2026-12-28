@@ -193,11 +193,19 @@ impl Daemon {
         {
             tracing::info!(error = %e, "the list of devices was not updated");
         }
-        let out = lock(&self.trust).as_mut().ok_or("not signed in")?.act(
-            &self.key.secret_key(),
-            TrustKind::Computer,
-            act,
-        )?;
+        let out = {
+            let mut slot = lock(&self.trust);
+            let k = slot.as_mut().ok_or("not signed in")?;
+            let before = k.kept.clone();
+            let out = k.act(&self.key.secret_key(), TrustKind::Computer, act)?;
+            // Being approved may send nothing, so nothing later writes it.
+            if k.kept != before
+                && let Err(e) = save(&self.home, &a, &k.kept)
+            {
+                tracing::error!(error = %e, "cannot write trust.json");
+            }
+            out
+        };
         self.trust_send(out.posts).await?;
         Ok(Response::Trust {
             recovery_code: out.recovery_code,

@@ -139,6 +139,15 @@ pub struct StartOptions {
     pub port: Option<u16>,
 }
 
+/// What decides the icon of a computer (ADR 0112).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Look {
+    /// Its operating system (`windows`, `macos`, `linux`), if known.
+    pub os: Option<String>,
+    /// The icon its user chose, if any.
+    pub icon: Option<String>,
+}
+
 /// A running device.
 #[derive(Clone)]
 pub struct Instance {
@@ -157,6 +166,8 @@ pub struct Instance {
     self_name: Arc<RwLock<Option<String>>>,
     /// The in-process session that answers local access.
     local: Arc<std::sync::OnceLock<Arc<hopdir_serve::ServeSession>>>,
+    /// How the account's devices look, this one included.
+    looks: Arc<RwLock<HashMap<PublicKey, Look>>>,
     /// Names other devices gave themselves, cleaned (ADR 0041).
     names: Arc<Mutex<HashMap<PublicKey, String>>>,
     /// Counts changes of `names`.
@@ -259,6 +270,7 @@ impl Instance {
             cache: Arc::default(),
             self_name: Arc::default(),
             local: Arc::default(),
+            looks: Arc::default(),
             names: Arc::default(),
             names_changed: tokio::sync::watch::Sender::new(0),
         };
@@ -519,6 +531,29 @@ impl Instance {
         if changed {
             self.announce_name();
         }
+    }
+
+    /// Tells how the account's devices look, as far as is known.
+    pub fn set_looks(&self, looks: HashMap<PublicKey, Look>) {
+        *self.looks.write().unwrap_or_else(|e| e.into_inner()) = looks;
+    }
+
+    /// How `device` looks (this one's name included). Devices paired without
+    /// an account do not tell.
+    pub fn look_of(&self, device: &str) -> Look {
+        let me = self.self_name().as_deref() == Some(device);
+        let key = if me {
+            Some(self.id())
+        } else {
+            self.devices().get(device).map(|d| d.key)
+        };
+        let looks = self.looks.read().unwrap_or_else(|e| e.into_inner());
+        let look = key.and_then(|k| looks.get(&k).cloned());
+        let mut look = look.unwrap_or_default();
+        if me {
+            look.os = Some(crate::coord::os_name().to_owned());
+        }
+        look
     }
 
     /// This device's own name, if set.

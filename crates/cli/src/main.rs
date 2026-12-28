@@ -166,6 +166,13 @@ enum Command {
         /// The new name, e.g. "Pavel's MacBook".
         name: Option<String>,
     },
+    /// Show or choose this computer's icon on your other devices, in
+    /// `~/Hopdir` and in the phone and TV apps.
+    Icon {
+        /// The icon; `default` is the one of its system.
+        #[arg(value_parser = ["default", "pc", "laptop", "mini", "server", "penguin"])]
+        icon: Option<String>,
+    },
     /// Keep this computer awake while Hopdir runs (off by default).
     KeepAwake {
         /// `on` or `off`.
@@ -933,6 +940,19 @@ async fn run(cli: Cli) -> Result<()> {
                 return Err("unexpected reply".into());
             };
             println!("{}", s.name);
+            Ok(())
+        }
+        Command::Icon { icon: Some(icon) } => {
+            let chosen = Some(icon.clone()).filter(|i| i != "default");
+            call(&c, Request::SetIcon { icon: chosen }).await?;
+            println!("icon: {icon}");
+            Ok(())
+        }
+        Command::Icon { icon: None } => {
+            let Response::Status(s) = call(&c, Request::Status).await? else {
+                return Err("unexpected reply".into());
+            };
+            println!("{}", s.icon.as_deref().unwrap_or("default"));
             Ok(())
         }
         Command::KeepAwake { state } => {
