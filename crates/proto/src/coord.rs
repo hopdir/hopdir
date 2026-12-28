@@ -161,6 +161,14 @@ pub struct SetIcon {
     pub icon: Option<String>,
 }
 
+/// `POST /v1/devices/name`: the calling computer's name in the account.
+/// Answered with 409 if another device of the account has it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetName {
+    /// The new name.
+    pub name: String,
+}
+
 /// A phone or a TV of the account. It connects to the computers with a key
 /// that only it has; they let it in to their phone server and nothing else.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

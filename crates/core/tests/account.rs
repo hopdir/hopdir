@@ -503,6 +503,61 @@ async fn account_devices_stay_reachable_without_the_server() {
     desk.task.await.unwrap().unwrap();
 }
 
+/// Renaming a computer renames it in the account too, where the phones look
+/// for it, also when it was renamed without the server (ADR 0114).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_name_reaches_the_account() {
+    let dirs = tempfile::tempdir().unwrap();
+    let coord = coordinator(dirs.path()).await;
+    let (desk, dc) = start(Home::at(dirs.path().join("desk"))).await;
+    let (lap, lc) = start(Home::at(dirs.path().join("lap"))).await;
+    login(&coord, &dc, "desk").await;
+    login(&coord, &lc, "lap").await;
+    let names = async || {
+        let store = &coord.app().store;
+        let account = store.account_for_email(EMAIL, now()).await.unwrap();
+        let devices = store.devices(&account.id).await.unwrap();
+        devices.into_iter().map(|d| d.name).collect::<Vec<_>>()
+    };
+    let rename = async |name: &str| {
+        let name = name.to_owned();
+        dc.call(Request::SetName { name }).await
+    };
+    let setting = || Settings::load(&desk.home).unwrap().name;
+
+    rename("Studio").await.unwrap();
+    assert_eq!(names().await, ["Studio", "lap"]);
+    assert_eq!(setting().as_deref(), Some("Studio"));
+
+    // Another device has it: nothing changes.
+    assert!(rename("lap").await.is_err());
+    assert_eq!(names().await, ["Studio", "lap"]);
+    assert_eq!(setting().as_deref(), Some("Studio"));
+
+    // Renamed while it did not tell the server: told at the next start.
+    dc.call(Request::Stop).await.unwrap();
+    let home = desk.home.clone();
+    desk.task.await.unwrap().unwrap();
+    drop(desk.daemon);
+    let daemon = {
+        let mut s = Settings::load(&home).unwrap();
+        s.name = Some("Attic".into());
+        s.save(&home).unwrap();
+        Daemon::start(home.clone(), None).await.unwrap()
+    };
+    let task = tokio::spawn(Arc::clone(&daemon).run(std::future::pending()));
+    until(
+        "the new name in the account",
+        Duration::from_secs(20),
+        async || (names().await == ["Attic", "lap"]).then_some(()),
+    )
+    .await;
+    task.abort();
+
+    lc.call(Request::Stop).await.unwrap();
+    lap.task.await.unwrap().unwrap();
+}
+
 /// A database that lists a device nobody confirmed, as a compromised server
 /// would; the recovery code; and starting over (ADR 0107).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

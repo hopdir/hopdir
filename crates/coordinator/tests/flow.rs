@@ -335,6 +335,23 @@ async fn run(db: &str) {
     assert_eq!(icon(serde_json::Value::Null).await.unwrap().status(), 204);
     until(&mut lw, |l| shown(l).is_none()).await;
 
+    // It gets another name, and the laptop hears of it (ADR 0114).
+    let name = |name: &str| {
+        http.post(format!("{}/v1/devices/name", base(&c)))
+            .bearer_auth(&desktop.token)
+            .json(&serde_json::json!({ "name": name }))
+            .send()
+    };
+    assert_eq!(name("laptop").await.unwrap().status(), 409, "taken");
+    assert_eq!(name("Studio").await.unwrap().status(), 204);
+    until(&mut lw, |l| {
+        l.devices
+            .iter()
+            .any(|d| d.id == desktop.id && d.name == "Studio")
+    })
+    .await;
+    assert_eq!(name("Studio").await.unwrap().status(), 204, "its own name");
+
     // The desktop stops answering (no pongs, socket left open): it is
     // offline for the laptop within 10 s.
     let silent = Instant::now();

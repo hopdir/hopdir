@@ -66,11 +66,14 @@ pub fn release_key() -> Option<&'static str> {
         .or_else(|| (!RELEASE_KEY.is_empty()).then_some(RELEASE_KEY))
 }
 
-/// The file name of a channel's manifest for this system. macOS has its own
-/// (ADR 0074), so that Mac and Windows releases do not wait for each other.
+/// The file name of a channel's manifest for this system. macOS (ADR 0074)
+/// and Linux (ADR 0113) have their own, so that no system's release waits
+/// for another's or takes its files out of the manifest.
 pub fn manifest_name(channel: &str) -> String {
     if cfg!(target_os = "macos") {
         format!("{channel}-macos.json")
+    } else if cfg!(target_os = "linux") {
+        format!("{channel}-linux.json")
     } else {
         format!("{channel}.json")
     }

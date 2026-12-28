@@ -141,6 +141,9 @@ pub struct Daemon {
     pairing: crate::pair::Pairing,
     cloud: Mutex<Cloud>,
     cloud_connected: AtomicBool,
+    /// The name last sent to the account after it was found to differ, so
+    /// that it is sent once and not with every list.
+    name_sent: Mutex<Option<String>>,
     /// Which devices of the account this one believes in (ADR 0107), while
     /// signed in. Locked after `cloud`, never before it.
     trust: Mutex<Option<hopdir_trust::Keeper>>,
@@ -246,6 +249,7 @@ impl Daemon {
             agent_log,
             cloud: Mutex::default(),
             cloud_connected: AtomicBool::new(false),
+            name_sent: Mutex::new(None),
             trust: Mutex::new(None),
             trust_turn: tokio::sync::Mutex::new(()),
             applying: Mutex::new(()),
@@ -447,15 +451,94 @@ impl Daemon {
             .unwrap_or_else(crate::devices::default_name)
     }
 
-    /// Sets this device's name and tells the connected devices.
+    /// Sets this device's name and tells the connected devices and the
+    /// account: phones ask for this computer by its name there (ADR 0114).
     async fn set_name(&self, raw: &str) -> Result<Response, String> {
         let name = crate::devices::clean_name(raw).ok_or("the name is empty")?;
         let _edit = self.edit("renaming this device").await?;
+        let account = lock(&self.cloud).account.clone();
+        if let Some(a) = account {
+            match self.name_in_account(&a, &name).await {
+                Ok(()) => {}
+                // The two names must not differ, so it stays as it was.
+                Err(e @ (coord::CoordError::Refused(_) | coord::CoordError::Version(_))) => {
+                    return Err(e.to_string());
+                }
+                // Sent when the server answers again (`match_account_name`).
+                Err(e) => {
+                    tracing::warn!(error = %e, "the account hears the new name later");
+                    *lock(&self.name_sent) = None;
+                }
+            }
+        }
         let mut s = Settings::load(&self.home).map_err(|e| e.to_string())?;
         s.name = Some(name.clone());
         s.save(&self.home).map_err(|e| e.to_string())?;
         self.refresh_self_name();
         Ok(Response::Done)
+    }
+
+    /// Gives this device `name` in `account`.
+    async fn name_in_account(
+        &self,
+        account: &Account,
+        name: &str,
+    ) -> Result<(), coord::CoordError> {
+        coord::Coordinator::new(&account.server)
+            .set_name(&account.token, name)
+            .await?;
+        self.note_account_name(name);
+        Ok(())
+    }
+
+    /// Remembers the name this device has in the account.
+    fn note_account_name(&self, name: &str) {
+        let mut cloud = lock(&self.cloud);
+        if let Some(a) = cloud.account.as_mut()
+            && a.device_name != name
+        {
+            name.clone_into(&mut a.device_name);
+            if let Err(e) = a.save(&self.home) {
+                tracing::warn!(error = %e, "cannot save account.toml");
+            }
+        }
+    }
+
+    /// Makes the name this device goes by and the one it has in the account
+    /// (`listed`) the same: it may have been renamed while the server did
+    /// not answer, or by a version that did not tell it. If another device
+    /// of the account has the name, this one goes by `listed`.
+    async fn match_account_name(&self, listed: String) {
+        let _edit = self.edit_wait("matching this device's name").await;
+        self.note_account_name(&listed);
+        let name = self.computer_name();
+        if name == listed || lock(&self.name_sent).replace(name.clone()) == Some(name.clone()) {
+            return;
+        }
+        let Some(account) = lock(&self.cloud).account.clone() else {
+            return;
+        };
+        match self.name_in_account(&account, &name).await {
+            Ok(()) => tracing::info!(%name, was = %listed, "the account has the new name"),
+            Err(coord::CoordError::Refused(why)) => {
+                tracing::warn!(%name, %listed, %why, "going by the name in the account");
+                let saved = Settings::load(&self.home).and_then(|mut s| {
+                    s.name = None;
+                    s.save(&self.home)
+                });
+                if let Err(e) = saved {
+                    tracing::warn!(error = %e, "cannot save the name");
+                }
+                self.refresh_self_name();
+            }
+            Err(e @ coord::CoordError::Version(_)) => {
+                tracing::warn!(error = %e, "the account keeps the old name");
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "the account hears the new name later");
+                *lock(&self.name_sent) = None;
+            }
+        }
     }
 
     /// The server keeps the choice and tells the account's devices, this one
@@ -1232,6 +1315,11 @@ impl Daemon {
                             d.trust_heard(view);
                         }
                         d.on_device_list(&list, false);
+                        let me = d.inst.id().to_string();
+                        if let Some(own) = list.devices.iter().find(|x| x.public_key == me) {
+                            let (d, listed) = (Arc::clone(&d), own.name.clone());
+                            tokio::spawn(async move { d.match_account_name(listed).await });
+                        }
                         if let Some(a) = lock(&d.cloud).account.clone()
                             && let Err(e) = a.save_devices(&d.home, &list)
                         {

@@ -661,6 +661,18 @@ impl Store {
         Ok(())
     }
 
+    /// Renames a device. Returns false, and changes nothing, if another
+    /// device of the account has the name.
+    pub async fn rename_device(&self, d: &Device, name: &str) -> Result<bool> {
+        let others = self.devices(&d.account_id).await?;
+        if others.iter().any(|o| o.id != d.id && o.name == name) {
+            return Ok(false);
+        }
+        on_pool!(self, p => sqlx::query("UPDATE devices SET name = $1 WHERE id = $2")
+            .bind(name).bind(&d.id).execute(p).await?.rows_affected());
+        Ok(true)
+    }
+
     /// Records contact with a device.
     pub async fn touch_device(&self, id: &str, now: i64) -> Result<()> {
         on_pool!(self, p => sqlx::query("UPDATE devices SET last_seen_at = $1 WHERE id = $2")

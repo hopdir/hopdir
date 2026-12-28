@@ -9,7 +9,7 @@ use futures_util::{SinkExt as _, StreamExt as _};
 use hopdir_net::{DeviceKey, Node};
 use hopdir_proto::coord::{
     ApiError, ClientEvent, DeviceList, LOGIN_PROOF_PREFIX, LoginPoll, LoginPollResult, LoginStart,
-    LoginStarted, ServerEvent, SetIcon, TrustPost, TrustView, WELL_KNOWN_PATH, WellKnown,
+    LoginStarted, ServerEvent, SetIcon, SetName, TrustPost, TrustView, WELL_KNOWN_PATH, WellKnown,
 };
 use tokio::sync::{mpsc, watch};
 use tokio_websockets::{ClientBuilder, Message};
@@ -264,6 +264,32 @@ impl Coordinator {
             Err(self.unreachable("the server has to be updated first"))
         } else {
             Err(self.unreachable(format!("HTTP {}", r.status())))
+        }
+    }
+
+    /// Sets this device's name in the account (ADR 0114).
+    /// [`CoordError::Refused`]: another device has it.
+    /// [`CoordError::Version`]: the server is too old to rename one.
+    pub async fn set_name(&self, token: &str, name: &str) -> Result<(), CoordError> {
+        let r = self
+            .http
+            .post(format!("{}/v1/devices/name", self.server))
+            .bearer_auth(token)
+            .json(&SetName {
+                name: name.to_owned(),
+            })
+            .send()
+            .await
+            .map_err(|e| self.unreachable(e))?;
+        match r.status() {
+            s if s.is_success() => Ok(()),
+            reqwest::StatusCode::CONFLICT => Err(CoordError::Refused(format!(
+                "another device of your account is called {name:?}"
+            ))),
+            reqwest::StatusCode::NOT_FOUND => Err(CoordError::Version(
+                "the server has to be updated before a computer can be renamed".into(),
+            )),
+            s => Err(self.unreachable(format!("HTTP {s}"))),
         }
     }
 

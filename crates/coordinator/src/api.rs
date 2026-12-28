@@ -15,7 +15,7 @@ use axum::{
 use hopdir_proto::coord::{
     self, ApiError, COMPUTER_ICONS, ClientEvent, DeviceList, LOGIN_PROOF_PREFIX, LoginPoll,
     LoginPollResult, LoginStart, LoginStarted, OFFLINE_AFTER_S, PING_INTERVAL_S, ServerEvent,
-    SetIcon, WellKnown,
+    SetIcon, SetName, WellKnown,
 };
 use iroh_base::{PublicKey, Signature};
 use tokio::sync::mpsc;
@@ -476,6 +476,29 @@ pub async fn set_icon(
         return Err(Fail::new(StatusCode::BAD_REQUEST, "no such icon"));
     }
     app.store.set_icon(&d.id, req.icon.as_deref()).await?;
+    app.presence.broadcast(&d.account_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /v1/devices/name`: the calling computer's name (ADR 0114).
+pub async fn set_name(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(req): Json<SetName>,
+) -> ApiResult<StatusCode> {
+    let d = device_from(&app, &headers).await?;
+    if !d.is_computer() {
+        return Err(Fail::new(
+            StatusCode::BAD_REQUEST,
+            "only a computer can be renamed",
+        ));
+    }
+    if !app.store.rename_device(&d, &clean_name(&req.name)).await? {
+        return Err(Fail::new(
+            StatusCode::CONFLICT,
+            "another device of the account has this name",
+        ));
+    }
     app.presence.broadcast(&d.account_id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
