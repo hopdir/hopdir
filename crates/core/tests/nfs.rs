@@ -265,11 +265,15 @@ async fn the_nfs_server_shows_and_changes_online_devices() {
     let root = c.root_nfs_fh3();
 
     // Browsing.
-    assert_eq!(names(&list(&mut c, &root).await.unwrap()), ["owner"]);
+    // The `._` names carry the computers' icons for Finder (ADR 0112).
+    assert_eq!(
+        names(&list(&mut c, &root).await.unwrap()),
+        ["._owner", "owner"]
+    );
     let owner_fh = lookup(&mut c, &root, "owner").await.unwrap();
     assert_eq!(
         names(&list(&mut c, &owner_fh).await.unwrap()),
-        ["docs", "tree"]
+        ["._Icon\r", "docs", "tree"]
     );
     let docs_fh = lookup(&mut c, &owner_fh, "docs").await.unwrap();
     assert_eq!(
@@ -518,10 +522,13 @@ async fn the_nfs_server_shows_this_devices_own_shares() {
     // Without a name it cannot list itself.
     assert!(names(&list(&mut c, &root).await.unwrap()).is_empty());
     me.set_self_name(Some("mac".into()));
-    assert_eq!(names(&list(&mut c, &root).await.unwrap()), ["mac"]);
+    assert_eq!(names(&list(&mut c, &root).await.unwrap()), ["._mac", "mac"]);
 
     let mac = lookup(&mut c, &root, "mac").await.unwrap();
-    assert_eq!(names(&list(&mut c, &mac).await.unwrap()), ["docs"]);
+    assert_eq!(
+        names(&list(&mut c, &mac).await.unwrap()),
+        ["._Icon\r", "docs"]
+    );
     let docs_fh = lookup(&mut c, &mac, "docs").await.unwrap();
     let hello = lookup(&mut c, &docs_fh, "hello.txt").await.unwrap();
     let r = c

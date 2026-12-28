@@ -216,6 +216,45 @@ impl<B: Backend> NfsFs<B> {
         matches!(self.vfs.key(dir), Ok(Key::Device(_))).then(|| file.ino(dir))
     }
 
+    /// The attributes of a hidden file with `size` bytes.
+    fn hidden_attr(&self, ino: u64, size: usize) -> fattr3 {
+        let attr = Attr {
+            kind: NodeKind::File,
+            size: size as u64,
+            mtime_ns: 0,
+            mode: 0o444,
+            file_id: ino,
+            version: 0,
+        };
+        fattr(ino, &attr, self.uid, self.gid, false)
+    }
+
+    /// The `._` files behind the computers' icons that belong in the listing
+    /// of `dir`. Once macOS has listed a folder it does not ask for a `._`
+    /// name it did not see there, so these must be seen (ADR 0112).
+    fn twins(&self, dir: &Key, ino: u64, items: &[DirItem]) -> Vec<(String, u64, fattr3)> {
+        let of = |name: String, ino: u64| {
+            let size = self.hidden_file(ino)?.len();
+            Some((name, ino, self.hidden_attr(ino, size)))
+        };
+        match dir {
+            Key::Root => items
+                .iter()
+                .filter_map(|i| {
+                    let folder = self.vfs.remember(i.key.clone());
+                    of(format!("._{}", i.name), FolderFile::Info.ino(folder))
+                })
+                .collect(),
+            Key::Device(_) => of(
+                format!("._{}", icon::FINDER_ICON),
+                FolderFile::IconFork.ino(ino),
+            )
+            .into_iter()
+            .collect(),
+            Key::Node { .. } => Vec::new(),
+        }
+    }
+
     /// What `id` stands for.
     fn key(&self, id: &FileHandleU64) -> Result<Key, nfsstat3> {
         let ino = id.as_u64();
@@ -388,6 +427,8 @@ impl<B: Backend> NfsFs<B> {
 struct Entries<B: Backend> {
     fs: Arc<Vfs<B>>,
     items: Arc<Vec<DirItem>>,
+    /// Listed after `items`: see [`NfsFs::twins`].
+    twins: Vec<(String, u64, fattr3)>,
     at: usize,
     uid: u32,
     gid: u32,
@@ -397,7 +438,17 @@ struct Entries<B: Backend> {
 impl<B: Backend> ReadDirPlusIterator<FileHandleU64> for Entries<B> {
     async fn next(&mut self) -> NextResult<DirEntryPlus<FileHandleU64>> {
         let Some(item) = self.items.get(self.at) else {
-            return NextResult::Eof;
+            let Some((name, ino, attr)) = self.twins.get(self.at - self.items.len()) else {
+                return NextResult::Eof;
+            };
+            self.at += 1;
+            return NextResult::Ok(DirEntryPlus {
+                fileid: *ino,
+                name: filename3::from(name.as_bytes().to_vec()),
+                cookie: self.at as u64,
+                name_attributes: Some(attr.clone()),
+                name_handle: Some(FileHandleU64::new(*ino)),
+            });
         };
         self.at += 1;
         let ino = self.fs.remember(item.key.clone());
@@ -456,15 +507,7 @@ impl<B: Backend> NfsReadFileSystem for NfsFs<B> {
     async fn getattr(&self, id: &FileHandleU64) -> Result<fattr3, nfsstat3> {
         let ino = id.as_u64();
         if let Some(bytes) = self.hidden_file(ino) {
-            let attr = Attr {
-                kind: NodeKind::File,
-                size: bytes.len() as u64,
-                mtime_ns: 0,
-                mode: 0o444,
-                file_id: ino,
-                version: 0,
-            };
-            return Ok(fattr(ino, &attr, self.uid, self.gid, false));
+            return Ok(self.hidden_attr(ino, bytes.len()));
         }
         if let Ok(key) = self.vfs.key(ino)
             && let Some(a) = self.doubles.attr(&key)
@@ -531,13 +574,15 @@ impl<B: Backend> NfsReadFileSystem for NfsFs<B> {
             e => status_of(&e),
         })?;
         let at = usize::try_from(cookie).map_err(|_| nfsstat3::NFS3ERR_BAD_COOKIE)?;
-        if at > items.len() {
+        let twins = self.twins(&key, dirid.as_u64(), &items);
+        if at > items.len() + twins.len() {
             return Err(nfsstat3::NFS3ERR_BAD_COOKIE);
         }
         Ok(Entries {
             writable: self.vfs.writable(&key),
             fs: Arc::clone(&self.vfs),
             items,
+            twins,
             at,
             uid: self.uid,
             gid: self.gid,
@@ -1000,8 +1045,8 @@ fn hidden_root_file(ino: u64) -> Option<Cow<'static, [u8]>> {
     }
 }
 
-/// The files that give a computer's folder its icon in Finder (ADR 0112),
-/// asked for by name and never listed, like the root's.
+/// The files that give a computer's folder its icon in Finder (ADR 0112).
+/// The two `._` ones are listed too: see [`NfsFs::twins`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FolderFile {
     /// `._name` next to the folder: its Finder info, with the "has a custom
@@ -1312,12 +1357,16 @@ mod tests {
             let root = c.root_nfs_fh3();
 
             // Browsing.
-            assert_eq!(list(&mut c, &root).await, ["laptop", "nas"]);
+            assert_eq!(
+                list(&mut c, &root).await,
+                ["laptop", "nas", "._laptop", "._nas"]
+            );
             let laptop = lookup(&mut c, &root, "laptop").await.unwrap();
             let docs = lookup(&mut c, &laptop, "Docs").await.unwrap();
 
             // The files that give a computer's folder its icon: found by
-            // name, not listed, and nowhere else.
+            // name, the `._` ones also listed (macOS does not ask for a `._`
+            // name missing from a listing it has), and nowhere else.
             let info = lookup(&mut c, &root, "._laptop").await.unwrap();
             assert_eq!(read_all(&mut c, &info).await, root_finder_info());
             let icon = lookup(&mut c, &laptop, "Icon\r").await.unwrap();
@@ -1331,7 +1380,7 @@ mod tests {
                 .obj_attributes
                 .size;
             assert_eq!(size, crate::Icon::Penguin.finder_icon().len() as u64);
-            assert_eq!(list(&mut c, &laptop).await, ["Docs"]);
+            assert_eq!(list(&mut c, &laptop).await, ["Docs", "._Icon\r"]);
             for (dir, n) in [(&root, "._gone"), (&docs, "Icon\r"), (&docs, "._Icon\r")] {
                 assert_eq!(
                     lookup(&mut c, dir, n).await,
@@ -1547,7 +1596,7 @@ mod tests {
                 .obj_attributes
                 .mtime;
             *fake.online.lock().unwrap() = vec!["nas".into()];
-            assert_eq!(list(&mut c, &root).await, ["nas"]);
+            assert_eq!(list(&mut c, &root).await, ["nas", "._nas"]);
             let after = c
                 .getattr(&GETATTR3args {
                     object: root.clone(),
