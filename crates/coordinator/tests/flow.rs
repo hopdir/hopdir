@@ -627,7 +627,12 @@ async fn installations_are_counted_and_spam_is_not() {
         .await
         .unwrap();
     // The phone and TV apps count too, under their own systems.
-    for (n, os) in [(210, "ios"), (211, "tvos"), (212, "beos")] {
+    for (n, os) in [(210, "ios"), (211, "tvos"), (212, "beos"), (213, "android")] {
+        // The ping comes second, so that the system is the one the endpoint stored.
+        store
+            .record_install(&id(n), "other", "aarch64", "0.1.16", tomorrow)
+            .await
+            .unwrap();
         let sent = http
             .post(format!("{}/v1/stats", base(&c)))
             .header("x-real-ip", "3.3.3.3")
@@ -641,20 +646,18 @@ async fn installations_are_counted_and_spam_is_not() {
             .await
             .unwrap();
         assert_eq!(sent.status(), 204);
-        store
-            .record_install(&id(n), os, "aarch64", "0.1.16", tomorrow)
-            .await
-            .unwrap();
     }
     let accounts = s.accounts;
     store.account_for_email("a@b.c", now()).await.unwrap();
     let s = store.install_stats(tomorrow).await.unwrap();
     assert_eq!(s.accounts, accounts + 1);
-    assert_eq!((s.total, s.active_1, s.active_30), (4, 4, 4));
+    assert_eq!((s.total, s.active_1, s.active_30), (5, 5, 5));
     let by = |os: &str| s.by_os.iter().find(|(o, _)| o == os).map(|(_, n)| *n);
     assert_eq!(by("windows"), Some(1));
     assert_eq!(by("ios"), Some(1));
     assert_eq!(by("tvos"), Some(1));
+    assert_eq!(by("android"), Some(1));
+    assert_eq!(by("other"), Some(1));
     c.shutdown().await;
 
     let db = support::sqlite();

@@ -108,7 +108,7 @@ pub async fn stats(
         "other"
     };
     let os = match clean_os(&p.os).as_str() {
-        "windows" | "macos" | "linux" | "ios" | "tvos" => clean_os(&p.os),
+        "windows" | "macos" | "linux" | "ios" | "tvos" | "android" => clean_os(&p.os),
         _ => "other".to_owned(),
     };
     // One address may bring only a few new ids an hour, so a script that
