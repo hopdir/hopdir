@@ -584,7 +584,13 @@ pub struct CodeQuery {
     /// in, go straight there instead of the sign-in page (the apps' buttons,
     /// ADR 0064, ADR 0097, ADR 0100). Ignored if not offered here.
     via: Option<String>,
+    /// `app`: the app that opened the page, on the same phone, takes
+    /// [`RETURN_LINK`], so the page ends with a way back to it.
+    back: Option<String>,
 }
+
+/// Opens the Hopdir app on the phone that shows the page, and nothing more.
+const RETURN_LINK: &str = "hopdir://signed-in";
 
 /// `GET /activate`: approve a device by its code.
 pub async fn activate_page(
@@ -592,8 +598,13 @@ pub async fn activate_page(
     headers: HeaderMap,
     Query(q): Query<CodeQuery>,
 ) -> Page {
+    let back = q.back.as_deref() == Some("app");
     let here = match &q.code {
-        Some(c) => format!("/activate?code={}", urlencode(c)),
+        Some(c) => format!(
+            "/activate?code={}{}",
+            urlencode(c),
+            if back { "&back=app" } else { "" }
+        ),
         None => "/activate".to_owned(),
     };
     // The id comes from the configuration, never from the address.
@@ -634,7 +645,7 @@ pub async fn activate_page(
                  <p class=muted>Check that the device shows this code:</p><p class=code>{code}</p>\
                  <p class=muted>Approve only a device you are signing in right now. It will be able to reach your other devices.</p>{phone}\
                  <form method=post action='/activate'><input type=hidden name=csrf value='{csrf}'>\
-                 <input type=hidden name=code value='{code}'>\
+                 <input type=hidden name=code value='{code}'>{back}\
                  <div class=choice><button name=decision value=deny>Deny</button>\
                  <button class=primary name=decision value=approve>Approve</button></div></form>",
                 name = esc(&l.name),
@@ -654,7 +665,12 @@ pub async fn activate_page(
                     String::new()
                 },
                 csrf = s.csrf,
-                code = esc(&code)
+                code = esc(&code),
+                back = if back {
+                    "<input type=hidden name=back value=app>"
+                } else {
+                    ""
+                }
             );
         }
         None => {
@@ -681,6 +697,8 @@ pub struct ActivateForm {
     code: String,
     decision: String,
     csrf: String,
+    /// See [`CodeQuery::back`].
+    back: Option<String>,
 }
 
 /// `POST /activate`.
@@ -710,10 +728,18 @@ pub async fn activate_post(
             "That code is unknown or expired.",
         ));
     }
+    // Back in the app instead of closing the tab, which may leave the user in
+    // the browser. A link, not a redirect: browsers open apps on a tap.
+    let end = if f.back.as_deref() == Some("app") {
+        format!("<a class='btn primary' href='{RETURN_LINK}'>Back to Hopdir</a>")
+    } else if approve {
+        "<button type=button class=primary id=close hidden>Close this tab</button>".to_owned()
+    } else {
+        String::new()
+    };
     let msg = if approve {
         "<p>Done. Your device is signing in now; you can close this page.</p>\
-         <p class=muted>If you have other devices, approve it on one of them too: open Hopdir there and compare the codes.</p>\
-         <button type=button class=primary id=close hidden>Close this tab</button>"
+         <p class=muted>If you have other devices, approve it on one of them too: open Hopdir there and compare the codes.</p>"
     } else {
         "<p>The device was refused.</p>"
     };
@@ -723,7 +749,7 @@ pub async fn activate_post(
         } else {
             "Device refused"
         },
-        &format!("{msg}<p class=foot><a href='/devices'>Your devices</a></p>"),
+        &format!("{msg}{end}<p class=foot><a href='/devices'>Your devices</a></p>"),
     ))
 }
 

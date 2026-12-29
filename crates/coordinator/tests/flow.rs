@@ -145,6 +145,20 @@ async fn sign_in(c: &Coordinator, browser: &reqwest::Client, name: &str) -> Devi
         .await
         .unwrap();
     assert!(page.contains(name), "{page}");
+    assert!(!page.contains("name=back"), "{page}");
+    // Opened by the Android app: the form keeps the way back to it.
+    let from_app = browser
+        .get(format!("{}/activate?code={typed}&back=app", base(c)))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        from_app.contains("<input type=hidden name=back value=app>"),
+        "{from_app}"
+    );
     // The page shows the code as the device does, to compare.
     assert!(
         page.contains(&format!("<p class=code>{}</p>", started.user_code)),
@@ -166,6 +180,7 @@ async fn sign_in(c: &Coordinator, browser: &reqwest::Client, name: &str) -> Devi
     assert!(policy.contains("script-src 'self';"), "{policy}");
     let page = r.text().await.unwrap();
     assert!(page.contains("Close this tab"), "{page}");
+    assert!(!page.contains("hopdir://"), "{page}");
     assert!(page.contains("<script src='/web.js'"), "{page}");
     let script = http
         .get(format!("{}/web.js", base(c)))

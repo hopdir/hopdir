@@ -466,6 +466,18 @@ async fn phone_signs_in_with_apple_natively() {
         to.starts_with("/auth/apple/start?return_to=%2Factivate%3Fcode%3D"),
         "{to}"
     );
+    // The way back to the Android app survives the sign-in; another value
+    // does not.
+    for (back, kept) in [("app", true), ("evil", false)] {
+        let r = http
+            .get(format!("{base}/activate?code={code}&via=apple&back={back}"))
+            .send()
+            .await
+            .unwrap();
+        let to = r.headers()["location"].to_str().unwrap();
+        assert_eq!(to.ends_with("%26back%3Dapp"), kept, "{to}");
+        assert!(!to.contains("evil"), "{to}");
+    }
     // The server's own sign-in page: Apple's button, then Google's, with the
     // apps' words.
     let text = http.get(format!("{base}/signin")).send().await.unwrap();

@@ -56,11 +56,11 @@ button:hover, .btn:hover { border-color: #3a4256; background: rgba(255, 255, 255
 /* Between the sign-in buttons and the e-mail form: a line with words in it. */
 .or { display: flex; align-items: center; gap: 12px; margin: 20px 0 16px; color: var(--muted); font-size: 14px; }
 .or::before, .or::after { content: ""; flex: 1; height: 1px; background: var(--line); }
-button.primary {
+button.primary, .btn.primary {
   color: #0b0d12; border-color: transparent; background: linear-gradient(135deg, var(--violet), var(--cyan)) border-box;
   box-shadow: 0 8px 30px -8px rgba(124, 92, 255, .6);
 }
-button.primary:hover { box-shadow: 0 12px 36px -8px rgba(34, 211, 238, .55); }
+button.primary:hover, .btn.primary:hover { box-shadow: 0 12px 36px -8px rgba(34, 211, 238, .55); }
 button.danger { color: #fca5a5; border-color: rgba(248, 113, 113, .35); }
 .choice { display: flex; gap: 10px; margin-top: 20px; }
 .device { margin: 0 0 14px; padding: 14px 16px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg-2); overflow-wrap: anywhere; }
