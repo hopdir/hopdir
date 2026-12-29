@@ -20,7 +20,7 @@ use iroh_base::PublicKey;
 use crate::{
     App,
     api::{self, ApiResult, Fail, LOGIN_TTL_S, POLL_INTERVAL_S},
-    secret,
+    billing, secret,
     store::{Device, LoginRequest},
 };
 
@@ -268,7 +268,15 @@ pub async fn account(
 ) -> ApiResult<Json<app::AccountInfo>> {
     let device = any_phone_from(&app, &headers).await?;
     let account = app.store.account(&device.account_id).await?;
+    let access = billing::access(
+        &app.store,
+        &app.config.billing,
+        &device.account_id,
+        crate::now(),
+    )
+    .await?;
     Ok(Json(app::AccountInfo {
+        plan: Some(access.words(crate::now())),
         account: account.map(|a| a.email).unwrap_or_default(),
         apple: api::apple_of(&app, &device.account_id).await?.is_some(),
     }))

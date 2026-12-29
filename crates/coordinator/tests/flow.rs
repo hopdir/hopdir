@@ -509,26 +509,47 @@ async fn ended_trial_needs_a_subscription() {
     // Paid: everything works again, and the list says until when.
     let store = Store::open(&db.url).await.unwrap();
     let until = now() + 30 * 86_400;
-    assert!(store.set_paid_until(EMAIL, Some(until)).await.unwrap());
+    assert!(
+        store
+            .set_paid_until(EMAIL, Some(until), Some("Personal"))
+            .await
+            .unwrap()
+    );
     let r = list().await.unwrap();
     assert_eq!(r.status(), 200);
     let l: DeviceList = r.json().await.unwrap();
     let plan = l.plan.unwrap();
     assert_eq!(plan.state, hopdir_proto::coord::PlanState::Paid);
     assert_eq!(plan.until, Some(until));
+    assert_eq!(plan.name.as_deref(), Some("Personal"));
+    // Paid for longer: the plan stays.
+    let until = until + 1;
+    assert!(
+        store
+            .set_paid_until(EMAIL, Some(until), None)
+            .await
+            .unwrap()
+    );
+    let l: DeviceList = list().await.unwrap().json().await.unwrap();
+    assert_eq!(l.plan.unwrap().name.as_deref(), Some("Personal"));
     let mut ws = events(&c, &d).await;
     let first = until_list(&mut ws).await;
     assert!(first.plan.is_some());
 
     // Lapsed: refused again, with the subscription named.
-    assert!(store.set_paid_until(EMAIL, Some(now() - 1)).await.unwrap());
+    assert!(
+        store
+            .set_paid_until(EMAIL, Some(now() - 1), None)
+            .await
+            .unwrap()
+    );
     let r = list().await.unwrap();
     assert_eq!(r.status(), 402);
     let why: hopdir_proto::coord::ApiError = r.json().await.unwrap();
     assert!(why.error.contains("subscription"), "{}", why.error);
     assert!(
         !store
-            .set_paid_until("nobody@example.com", None)
+            .set_paid_until("nobody@example.com", None, None)
             .await
             .unwrap()
     );

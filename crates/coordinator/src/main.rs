@@ -13,7 +13,7 @@
 use std::{io::BufRead as _, path::PathBuf, process::ExitCode};
 
 use clap::{Parser, Subcommand};
-use hopdir_coordinator::{Config, Coordinator, Store, auth, now};
+use hopdir_coordinator::{Config, Coordinator, Store, auth, billing::PLANS, now};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
@@ -67,6 +67,10 @@ enum UserAction {
         /// Last paid day, `YYYY-MM-DD` (paid through its end, UTC), or
         /// `none` to remove the subscription.
         until: String,
+        /// The plan it is for: Personal, Family or Team. Kept as it was if
+        /// not given.
+        #[arg(long, value_parser = plan_name)]
+        plan: Option<String>,
     },
 }
 
@@ -176,7 +180,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             Ok(())
         }
         Command::User {
-            action: UserAction::Paid { email, until },
+            action: UserAction::Paid { email, until, plan },
         } => {
             let until = match until.as_str() {
                 "none" => None,
@@ -191,7 +195,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                 .await
                 .map_err(|e| e.to_string())?;
             if !store
-                .set_paid_until(&email, until)
+                .set_paid_until(&email, until, plan.as_deref())
                 .await
                 .map_err(|e| e.to_string())?
             {
@@ -204,6 +208,15 @@ async fn run(cli: Cli) -> Result<(), String> {
             Ok(())
         }
     }
+}
+
+/// One of the plans, however its letters are typed.
+fn plan_name(s: &str) -> Result<String, String> {
+    PLANS
+        .iter()
+        .find(|p| p.eq_ignore_ascii_case(s))
+        .map(|p| (*p).to_owned())
+        .ok_or_else(|| format!("the plans are {}", PLANS.join(", ")))
 }
 
 /// The end of a `YYYY-MM-DD` day in UTC, as Unix seconds (the first second

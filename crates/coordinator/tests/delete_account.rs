@@ -267,6 +267,8 @@ async fn from_the_phone() {
         (info.account.as_str(), info.apple),
         ("anna@example.com", true)
     );
+    // Its trial is over; no address to subscribe at.
+    assert_eq!(info.plan.as_deref(), Some("Ended"));
 
     // Nothing goes without a token, with a code Apple does not know, or
     // with somebody else's Apple Account.

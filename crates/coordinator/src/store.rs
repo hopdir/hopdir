@@ -62,6 +62,17 @@ pub struct Account {
     pub email: String,
 }
 
+/// What an account may use the server for, on one that charges (ADR 0083).
+#[derive(Clone, Debug, PartialEq, Eq, FromRow)]
+pub struct Billing {
+    /// When the account was created, which starts its trial (Unix seconds).
+    pub created_at: i64,
+    /// Until when its subscription is paid (Unix seconds); none if never.
+    pub paid_until: Option<i64>,
+    /// The plan the subscription is for, as people read it (ADR 0115).
+    pub plan: Option<String>,
+}
+
 /// A registered device.
 #[derive(Clone, Debug, PartialEq, Eq, FromRow)]
 pub struct Device {
@@ -354,21 +365,27 @@ impl Store {
         })
     }
 
-    /// An account's creation time and the time its subscription is paid
-    /// until (ADR 0083).
-    pub async fn account_billing(&self, id: &str) -> Result<Option<(i64, Option<i64>)>> {
-        Ok(on_pool!(self, p => sqlx::query_as::<_, (i64, Option<i64>)>(
-            "SELECT created_at, paid_until FROM accounts WHERE id = $1")
+    /// An account's creation time, the time its subscription is paid until
+    /// (ADR 0083) and the plan it is for (ADR 0115).
+    pub async fn account_billing(&self, id: &str) -> Result<Option<Billing>> {
+        Ok(on_pool!(self, p => sqlx::query_as::<_, Billing>(
+            "SELECT created_at, paid_until, plan FROM accounts WHERE id = $1")
             .bind(id).fetch_optional(p).await?))
     }
 
     /// Sets the time the account's subscription is paid until (none: never
-    /// paid). Returns false if no account has this e-mail.
-    pub async fn set_paid_until(&self, email: &str, until: Option<i64>) -> Result<bool> {
+    /// paid) and the plan it is for (none: as it was). Returns false if no
+    /// account has this e-mail.
+    pub async fn set_paid_until(
+        &self,
+        email: &str,
+        until: Option<i64>,
+        plan: Option<&str>,
+    ) -> Result<bool> {
         let email = email.trim().to_lowercase();
         let n = on_pool!(self, p => sqlx::query(
-            "UPDATE accounts SET paid_until = $1 WHERE email = $2")
-            .bind(until).bind(&email).execute(p).await?.rows_affected());
+            "UPDATE accounts SET paid_until = $1, plan = COALESCE($2, plan) WHERE email = $3")
+            .bind(until).bind(plan).bind(&email).execute(p).await?.rows_affected());
         Ok(n > 0)
     }
 

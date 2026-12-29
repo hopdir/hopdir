@@ -1326,9 +1326,10 @@ async fn status(c: &Client, out: Output) -> Result<()> {
                         println!("plan: free trial, {d} day(s) left");
                     }
                     (hopdir_proto::coord::PlanState::Trial, None) => println!("plan: free trial"),
-                    (hopdir_proto::coord::PlanState::Paid, _) => {
-                        println!("plan: subscription active")
-                    }
+                    (hopdir_proto::coord::PlanState::Paid, _) => match &p.name {
+                        Some(name) => println!("plan: {name}"),
+                        None => println!("plan: subscription active"),
+                    },
                 }
             }
         }

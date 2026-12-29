@@ -798,7 +798,11 @@ fn plan_line(access: &crate::billing::Access) -> Option<String> {
                     link(&p.manage_url, "Subscribe")
                 ),
                 PlanState::Paid => format!(
-                    "<p>Subscription active.{}</p>",
+                    "<p>{}ubscription active.{}</p>",
+                    match &p.name {
+                        Some(name) => format!("{} s", esc(name)),
+                        None => "S".into(),
+                    },
                     link(&p.manage_url, "Manage")
                 ),
             })

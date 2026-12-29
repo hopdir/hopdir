@@ -252,6 +252,10 @@ pub struct DeviceList {
 pub struct Plan {
     /// `trial` or `paid`.
     pub state: PlanState,
+    /// What was bought, as people read it (`Personal`); none in a trial, and
+    /// from a server that does not know (ADR 0115).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     /// When it ends (Unix seconds); none for a subscription with no end set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub until: Option<i64>,

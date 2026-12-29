@@ -322,7 +322,7 @@ pub enum SyncEvent {
     /// The channel is up or down.
     Connected(bool),
     /// The account's devices.
-    Devices(DeviceList),
+    Devices(Box<DeviceList>),
     /// This device was revoked: it is signed out.
     Revoked,
     /// The account's trial or subscription on this server has ended (ADR
@@ -472,7 +472,7 @@ async fn sync_once(
                 match serde_json::from_str::<ServerEvent>(t) {
                     Ok(ServerEvent::Revoked) => return Ok(Done::Revoked),
                     Ok(ServerEvent::Devices(list)) => {
-                        if events.send(SyncEvent::Devices(list)).is_err() {
+                        if events.send(SyncEvent::Devices(Box::new(list))).is_err() {
                             return Ok(Done::Closed);
                         }
                     }

@@ -111,13 +111,18 @@ pub struct LoginApple {
     pub identity_token: String,
 }
 
-/// What deleting the account needs (`GET /v1/app/account`, ADR 0096).
+/// The account (`GET /v1/app/account`): for its screen, and what deleting it
+/// needs (ADR 0096).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountInfo {
     /// The account's e-mail address.
     pub account: String,
     /// It signs in with Apple: Apple should be asked to forget it too.
     pub apple: bool,
+    /// Its plan in a few words, to show as they are: `Free`, `Free trial,
+    /// 9 days left`, `Personal`, `Ended` (ADR 0115). None from an older server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
 }
 
 /// Deletes the account (`POST /v1/app/account/delete`, ADR 0096).

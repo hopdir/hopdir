@@ -8,9 +8,12 @@
 use axum::http::StatusCode;
 use hopdir_proto::coord::{Plan, PlanState};
 
-use crate::{api::Fail, config::BillingConfig, store::Store, store::StoreError};
+use crate::{api::Fail, config::BillingConfig, store::Billing, store::Store, store::StoreError};
 
 const DAY_S: i64 = 24 * 60 * 60;
+
+/// The plans that can be bought (ADR 0115), as people read them.
+pub const PLANS: [&str; 3] = ["Personal", "Family", "Team"];
 
 /// What an account may do on this server.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,6 +35,25 @@ impl Access {
         }
     }
 
+    /// The plan in a few words, for the phone app. No address to subscribe
+    /// at: Apple does not allow one in an app outside the United States.
+    pub fn words(&self, now: i64) -> String {
+        match self {
+            Self::Free => "Free".into(),
+            Self::Ended(_) => "Ended".into(),
+            Self::Plan(p) => match (p.state, p.until) {
+                (PlanState::Paid, _) => p.name.clone().unwrap_or_else(|| "Paid".into()),
+                (PlanState::Trial, None) => "Free trial".into(),
+                (PlanState::Trial, Some(until)) => {
+                    match ((until - now).max(0) + DAY_S - 1) / DAY_S {
+                        1 => "Free trial, 1 day left".into(),
+                        d => format!("Free trial, {d} days left"),
+                    }
+                }
+            },
+        }
+    }
+
     /// Whether the account may use the server.
     pub fn allowed(&self) -> bool {
         !matches!(self, Self::Ended(_))
@@ -46,8 +68,13 @@ impl Access {
     }
 }
 
-/// The access of an account from its creation time and paid-until time.
-pub fn access_of(c: &BillingConfig, created_at: i64, paid_until: Option<i64>, now: i64) -> Access {
+/// The access of an account from what the store has about it.
+pub fn access_of(c: &BillingConfig, b: &Billing, now: i64) -> Access {
+    let &Billing {
+        created_at,
+        paid_until,
+        ref plan,
+    } = b;
     if !c.enabled {
         return Access::Free;
     }
@@ -58,6 +85,7 @@ pub fn access_of(c: &BillingConfig, created_at: i64, paid_until: Option<i64>, no
     {
         return Access::Plan(Plan {
             state: PlanState::Paid,
+            name: plan.clone(),
             until: Some(p),
             manage_url,
         });
@@ -65,6 +93,7 @@ pub fn access_of(c: &BillingConfig, created_at: i64, paid_until: Option<i64>, no
     if now < trial_end {
         return Access::Plan(Plan {
             state: PlanState::Trial,
+            name: None,
             until: Some(trial_end),
             manage_url,
         });
@@ -93,7 +122,7 @@ pub async fn access(
         return Ok(Access::Free);
     }
     Ok(match store.account_billing(account_id).await? {
-        Some((created, paid)) => access_of(c, created, paid, now),
+        Some(b) => access_of(c, &b, now),
         None => Access::Ended("no such account".into()),
     })
 }
@@ -110,30 +139,44 @@ mod tests {
         }
     }
 
+    /// Created at `t0`, paid until then for a plan.
+    fn paid(t0: i64, until: Option<i64>) -> Billing {
+        Billing {
+            created_at: t0,
+            paid_until: until,
+            plan: until.map(|_| "Family".into()),
+        }
+    }
+
     #[test]
     fn off_means_free() {
         let c = BillingConfig::default();
-        assert_eq!(access_of(&c, 0, None, i64::MAX), Access::Free);
+        assert_eq!(access_of(&c, &paid(0, None), i64::MAX), Access::Free);
+        assert_eq!(Access::Free.words(0), "Free");
     }
 
     #[test]
     fn trial_then_ended_then_paid() {
         let c = on();
         let t0 = 1_000_000;
-        let a = access_of(&c, t0, None, t0 + 13 * DAY_S);
+        let a = access_of(&c, &paid(t0, None), t0 + 13 * DAY_S);
         assert_eq!(a.plan().unwrap().state, PlanState::Trial);
         assert_eq!(a.plan().unwrap().until, Some(t0 + 14 * DAY_S));
-        let ended = access_of(&c, t0, None, t0 + 14 * DAY_S);
+        let ended = access_of(&c, &paid(t0, None), t0 + 14 * DAY_S);
         assert!(!ended.allowed());
         assert!(
             matches!(&ended, Access::Ended(w) if w.contains("free trial") && w.contains("pricing"))
         );
-        let paid = access_of(&c, t0, Some(t0 + 100 * DAY_S), t0 + 50 * DAY_S);
-        assert_eq!(paid.plan().unwrap().state, PlanState::Paid);
-        let lapsed = access_of(&c, t0, Some(t0 + 100 * DAY_S), t0 + 100 * DAY_S);
+        let bought = access_of(&c, &paid(t0, Some(t0 + 100 * DAY_S)), t0 + 50 * DAY_S);
+        assert_eq!(bought.plan().unwrap().state, PlanState::Paid);
+        assert_eq!(bought.words(t0), "Family");
+        assert_eq!(ended.words(t0), "Ended");
+        assert_eq!(a.words(t0 + 13 * DAY_S), "Free trial, 1 day left");
+        assert_eq!(a.words(t0), "Free trial, 14 days left");
+        let lapsed = access_of(&c, &paid(t0, Some(t0 + 100 * DAY_S)), t0 + 100 * DAY_S);
         assert!(matches!(&lapsed, Access::Ended(w) if w.contains("subscription")));
         // Paid during the trial: the subscription is what shows.
-        let early = access_of(&c, t0, Some(t0 + 400 * DAY_S), t0 + DAY_S);
+        let early = access_of(&c, &paid(t0, Some(t0 + 400 * DAY_S)), t0 + DAY_S);
         assert_eq!(early.plan().unwrap().state, PlanState::Paid);
     }
 }
